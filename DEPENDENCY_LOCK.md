@@ -26,3 +26,8 @@ The official GStreamer Rust bindings `gstreamer = 0.22.8` supply the typed eleme
 ## Phase 4 native window
 
 The optional `studio` feature uses the official Gtk-rs `gtk4` crate at 0.8.2 with the `v4_10` feature. Gtk-rs GTK4 bindings are MIT-licensed. The Mint host initialized GTK 4.14.5 and GStreamer 1.24.2 together. The workspace uses the system GStreamer appsink for a 640×360 RGBA preview and keeps one pending frame for GTK. This preview copy is separate from the raw webcam and original recording paths. [Gtk-rs release](https://docs.rs/crate/gtk4/0.8.2)
+
+## Wireless discovery
+
+- Mint's distro ADB 34.0.4 (`1:34.0.4-1build3` on the reference host) exposes `adb pair`, `adb connect`, and `adb mdns services`. The app supplies the pairing code through stdin. No new Rust dependency or bundled ADB binary. [ADB command reference](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md)
+- The optional fallback uses the distro's `avahi-browse` utility when present. The reference inventory has `avahi-utils` 0.8-13ubuntu6.2, with the distro's LGPL-2.0-or-later license notice. It resolves the two Android wireless debugging service types. No Avahi binary is bundled. Parser fixtures cover ADB and Avahi discovery responses. [Avahi upstream](https://github.com/avahi/avahi)

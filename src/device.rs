@@ -2,10 +2,10 @@ use crate::report::Check;
 use crate::{diag, process};
 use std::path::Path;
 
-const ADB: &str = "/usr/bin/adb";
+pub const ADB: &str = "/usr/bin/adb";
 const SCRCPY_VERSION: &str = "5.0.1";
 
-fn parse_devices(output: &str) -> impl Iterator<Item = (&str, &str)> {
+fn entries(output: &str) -> impl Iterator<Item = (&str, &str, impl Iterator<Item = &str>)> {
     output
         .lines()
         .skip_while(|line| line.trim() != "List of devices attached")
@@ -13,8 +13,30 @@ fn parse_devices(output: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let (serial, state) = (fields.next()?, fields.next()?);
-            Some((serial, state))
+            Some((serial, state, fields))
         })
+}
+
+fn parse_devices(output: &str) -> impl Iterator<Item = (&str, &str)> {
+    entries(output).map(|(serial, state, _)| (serial, state))
+}
+
+#[cfg(feature = "studio")]
+pub fn authorized_network_devices() -> Result<Vec<(String, Option<String>)>, String> {
+    let output = device_list()?;
+    Ok(entries(&output)
+        .filter(|(serial, state, _)| {
+            *state == "device"
+                && (serial.ends_with("._adb-tls-connect._tcp")
+                    || serial.parse::<std::net::SocketAddr>().is_ok())
+        })
+        .map(|(serial, _, mut fields)| {
+            let model = fields
+                .find_map(|field| field.strip_prefix("model:"))
+                .map(|model| model.replace('_', " "));
+            (serial.to_owned(), model)
+        })
+        .collect())
 }
 
 fn device_list() -> Result<String, String> {

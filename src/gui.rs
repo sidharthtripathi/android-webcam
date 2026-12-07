@@ -1,5 +1,6 @@
 use crate::studio::{self, Event, Options, Session, PREVIEW_HEIGHT, PREVIEW_WIDTH};
 use crate::tray::Tray;
+use crate::{wifi, wifi_window};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4 as gtk;
@@ -24,11 +25,15 @@ struct View {
     placeholder: gtk::Label,
     status: gtk::Label,
     start: gtk::Button,
+    wifi: gtk::Button,
+    setup: gtk::Button,
     stop: gtk::Button,
     camera: gtk::DropDown,
     controls: gtk::Box,
     session: RefCell<Option<Session>>,
     pending_zoom: Cell<Option<f64>>,
+    wireless_session: Cell<bool>,
+    source_size: Cell<[i32; 2]>,
     tray: RefCell<Option<Tray>>,
     tray_available: Cell<bool>,
     closing: Cell<bool>,
@@ -69,12 +74,19 @@ fn build(application: &gtk::Application, synthetic: bool) {
     let stop = gtk::Button::with_label("Stop");
     stop.set_sensitive(false);
     toolbar.pack_start(&start);
+    let wifi = gtk::Button::with_label("Wi-Fi…");
+    wifi.set_visible(!synthetic);
+    toolbar.pack_start(&wifi);
     toolbar.pack_start(&stop);
     let quit = gtk::Button::with_label("Quit");
     toolbar.pack_end(&quit);
     let hide = gtk::Button::with_label("Hide to tray");
     hide.set_visible(false);
     toolbar.pack_end(&hide);
+    let setup = gtk::Button::with_label("Set up webcam");
+    setup
+        .set_visible(!synthetic && std::path::Path::new("/usr/lib/mintcam/setup-webcam").is_file());
+    toolbar.pack_end(&setup);
     window.set_titlebar(Some(&toolbar));
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
@@ -83,7 +95,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
     root.set_margin_top(16);
     root.set_margin_bottom(16);
     let capture = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let camera = gtk::DropDown::from_strings(&["Rear camera (0)", "Front camera (1, untested)"]);
+    let camera = gtk::DropDown::from_strings(&["Rear camera", "Front camera"]);
     camera.set_selected(load_camera());
     capture.append(&camera);
     camera.set_sensitive(!synthetic);
@@ -116,7 +128,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
     let placeholder = gtk::Label::new(Some(if synthetic {
         "Start the test preview"
     } else {
-        "Connect an authorized Redmi and select Start USB"
+        "Connect a phone by USB or select Wi-Fi"
     }));
     overlay.add_overlay(&placeholder);
     let selection = gtk::DrawingArea::new();
@@ -163,11 +175,15 @@ fn build(application: &gtk::Application, synthetic: bool) {
         placeholder,
         status,
         start,
+        wifi,
+        setup,
         stop,
         camera,
         controls,
         session: RefCell::new(None),
         pending_zoom: Cell::new(None),
+        wireless_session: Cell::new(false),
+        source_size: Cell::new([1920, 1080]),
         tray: RefCell::new(None),
         tray_available: Cell::new(false),
         closing: Cell::new(false),
@@ -180,6 +196,40 @@ fn build(application: &gtk::Application, synthetic: bool) {
         if let Some(view) = weak.upgrade() {
             view.stop();
         }
+    });
+    let weak = Rc::downgrade(&view);
+    view.setup.connect_clicked(move |button| {
+        let Some(view) = weak.upgrade() else { return };
+        button.set_sensitive(false);
+        view.start.set_sensitive(false);
+        view.wifi.set_sensitive(false);
+        view.status.set_text("Setting up the virtual webcam…");
+        let weak = Rc::downgrade(&view);
+        glib::MainContext::default().spawn_local(async move {
+            let setup = gtk::gio::spawn_blocking(|| {
+                crate::process::run(
+                    "/usr/bin/pkexec",
+                    &["/usr/lib/mintcam/setup-webcam", "--persist"],
+                    120,
+                )
+            })
+            .await;
+            if let Some(view) = weak.upgrade() {
+                view.setup.set_sensitive(true);
+                view.start.set_sensitive(true);
+                view.wifi.set_sensitive(true);
+                let message = match setup {
+                    Ok(Ok(output)) if output.code == 0 => {
+                        "Webcam ready. Choose USB or Wi-Fi.".into()
+                    }
+                    Ok(Ok(output)) if !output.stderr.trim().is_empty() => {
+                        output.stderr.trim().chars().take(280).collect::<String>()
+                    }
+                    _ => "Webcam setup did not finish.".into(),
+                };
+                view.status.set_text(&message);
+            }
+        });
     });
     let weak = Rc::downgrade(&view);
     quit.connect_clicked(move |_| {
@@ -282,7 +332,21 @@ fn build(application: &gtk::Application, synthetic: bool) {
     view.start.connect_clicked(move |_| {
         if let Some(view) = weak.upgrade() {
             start_defaults();
-            view.start();
+            view.start(None);
+        }
+    });
+    let wifi_defaults = reset_controls.clone();
+    let weak = Rc::downgrade(&view);
+    view.wifi.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            let weak = Rc::downgrade(&view);
+            let reset_controls = wifi_defaults.clone();
+            wifi_window::show(&view.window, move |target| {
+                if let Some(view) = weak.upgrade() {
+                    reset_controls();
+                    view.start(Some(target));
+                }
+            });
         }
     });
     let reset_action = reset_controls.clone();
@@ -386,7 +450,12 @@ fn install_crop(
             rect.end = (rect.start.0 + dx, rect.start.1 + dy);
             if let Some(view) = weak.upgrade() {
                 let widget = gesture.widget();
-                if let Some(command) = crop_command(rect, widget.width(), widget.height()) {
+                if let Some(command) = crop_command(
+                    rect,
+                    widget.width(),
+                    widget.height(),
+                    view.source_size.get(),
+                ) {
                     choosing.set(false);
                     view.send(command);
                     view.status
@@ -399,17 +468,23 @@ fn install_crop(
     overlay.add_controller(gesture);
 }
 
-fn crop_command(drag: Drag, width: i32, height: i32) -> Option<String> {
-    let scale = (f64::from(width) / 1920.0).min(f64::from(height) / 1080.0);
+fn crop_command(
+    drag: Drag,
+    width: i32,
+    height: i32,
+    [source_width, source_height]: [i32; 2],
+) -> Option<String> {
+    let (source_width, source_height) = (f64::from(source_width), f64::from(source_height));
+    let scale = (f64::from(width) / source_width).min(f64::from(height) / source_height);
     if scale <= 0.0 {
         return None;
     }
-    let x_offset = (f64::from(width) - 1920.0 * scale) / 2.0;
-    let y_offset = (f64::from(height) - 1080.0 * scale) / 2.0;
+    let x_offset = (f64::from(width) - source_width * scale) / 2.0;
+    let y_offset = (f64::from(height) - source_height * scale) / 2.0;
     let point = |(x, y): (f64, f64)| {
         (
-            ((x - x_offset) / scale).clamp(0.0, 1920.0) as i32 & !1,
-            ((y - y_offset) / scale).clamp(0.0, 1080.0) as i32 & !1,
+            ((x - x_offset) / scale).clamp(0.0, source_width) as i32 & !1,
+            ((y - y_offset) / scale).clamp(0.0, source_height) as i32 & !1,
         )
     };
     let (x1, y1) = point(drag.start);
@@ -436,27 +511,38 @@ impl View {
         }
     }
 
-    fn start(&self) {
+    fn start(&self, wifi: Option<wifi::Target>) {
+        if self.session.borrow().is_some() || self.closing.get() {
+            return;
+        }
         let Ok(project) = std::env::current_dir() else {
             self.status
                 .set_text("Cannot read the current project directory.");
             return;
         };
-        if !self.synthetic && !project.join("scripts/setup-scrcpy").is_file() {
-            self.status
-                .set_text("Open MintCam from its project directory.");
-            return;
-        }
+        self.wireless_session.set(wifi.is_some());
         let options = Options {
             project,
             synthetic: self.synthetic,
-            camera: self.camera.selected().to_string(),
+            camera: if self.camera.selected() == 1 {
+                "front"
+            } else {
+                "back"
+            }
+            .into(),
             preview: self.preview.is_active() && self.window.is_visible(),
+            wifi,
         };
         self.start.set_sensitive(false);
+        self.wifi.set_sensitive(false);
+        self.setup.set_sensitive(false);
         self.stop.set_sensitive(true);
         self.camera.set_sensitive(false);
-        self.status.set_text("Starting camera…");
+        self.status.set_text(if self.wireless_session.get() {
+            "Starting camera over Wi-Fi…"
+        } else {
+            "Starting camera…"
+        });
         *self.session.borrow_mut() = Some(studio::start(options));
     }
 
@@ -485,10 +571,11 @@ impl View {
         }
         if let Some(zoom) = self.pending_zoom.take() {
             if self.controls.is_sensitive() {
-                let width = (1920.0 / zoom) as i32 & !1;
-                let height = (1080.0 / zoom) as i32 & !1;
-                let x = ((1920 - width) / 2) & !1;
-                let y = ((1080 - height) / 2) & !1;
+                let [source_width, source_height] = self.source_size.get();
+                let width = (f64::from(source_width) / zoom) as i32 & !1;
+                let height = (f64::from(source_height) / zoom) as i32 & !1;
+                let x = ((source_width - width) / 2) & !1;
+                let y = ((source_height - height) / 2) & !1;
                 if self.send(format!("crop {x} {y} {width} {height}")) {
                     if zoom > 1.0 {
                         self.status
@@ -518,12 +605,24 @@ impl View {
                 }
                 for event in session.events.try_iter() {
                     match event {
-                        Event::Ready => {
-                            self.status.set_text(if self.synthetic {
-                                "Test preview active"
+                        Event::Ready(size) => {
+                            self.source_size.set(size);
+                            let transport = if self.wireless_session.get() {
+                                "Wi-Fi"
                             } else {
-                                "Live · MintCam Webcam · 1080p30"
-                            });
+                                "USB"
+                            };
+                            let source = if size == [1280, 720] {
+                                " · 720p source"
+                            } else {
+                                ""
+                            };
+                            let text = if self.synthetic {
+                                "Test preview active".into()
+                            } else {
+                                format!("Live · {transport} · MintCam Webcam · 1080p30{source}")
+                            };
+                            self.status.set_text(&text);
                             self.controls.set_sensitive(!self.synthetic);
                         }
                         Event::Status(message) => self.status.set_text(&message),
@@ -537,6 +636,8 @@ impl View {
             self.picture.set_paintable(gdk::Paintable::NONE);
             self.placeholder.set_visible(true);
             self.start.set_sensitive(true);
+            self.wifi.set_sensitive(true);
+            self.setup.set_sensitive(true);
             self.stop.set_sensitive(false);
             self.camera.set_sensitive(!self.synthetic);
             self.controls.set_sensitive(false);
@@ -593,13 +694,17 @@ mod tests {
             end: (160.0, 160.0),
         };
         assert_eq!(
-            crop_command(drag, 960, 680).as_deref(),
+            crop_command(drag, 960, 680, [1920, 1080]).as_deref(),
             Some("crop 320 180 1280 720")
         );
         let border = Drag {
             start: (0.0, 0.0),
             end: (960.0, 60.0),
         };
-        assert_eq!(crop_command(border, 960, 680), None);
+        assert_eq!(crop_command(border, 960, 680, [1920, 1080]), None);
+        assert_eq!(
+            crop_command(drag, 960, 680, [1280, 720]).as_deref(),
+            Some("crop 212 120 854 480")
+        );
     }
 }

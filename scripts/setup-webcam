@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${1:-}
+if (( $# > 1 )) || [[ $mode != '' && $mode != --persist && $mode != --ensure ]]; then
+    printf '%s\n' 'Usage: setup-webcam [--persist|--ensure]' >&2
+    exit 2
+fi
+if (( EUID != 0 )); then
+    printf '%s\n' 'Run sudo ./scripts/setup-webcam to configure the MintCam loopback device.' >&2
+    exit 1
+fi
+
+webcam_nodes() {
+    local node
+    for node in /sys/class/video4linux/video*; do
+        if [[ -f $node/name && $(<"$node/name") == 'MintCam Webcam' ]]; then
+            printf '%s\n' "${node##*/}"
+        fi
+    done
+    return 0
+}
+
+mapfile -t found < <(webcam_nodes)
+if (( ${#found[@]} > 1 )); then
+    printf '%s\n' 'More than one device is named MintCam Webcam.' >&2
+    exit 1
+fi
+
+legacy=
+for node in /sys/class/video4linux/video*; do
+    if [[ -f $node/name && $(<"$node/name") == 'MintCam Source (internal)' ]]; then
+        legacy=yes
+    fi
+done
+
+if [[ -n $legacy && $mode != --ensure ]]; then
+    devices=$(v4l2-ctl --list-devices)
+    names=$(awk -F ' \\(platform:v4l2loopback-' 'NF == 2 { print $1 }' <<< "$devices")
+    if [[ -z $names ]]; then
+        printf '%s\n' 'Could not identify the loaded v4l2loopback devices.' >&2
+        exit 1
+    fi
+    while IFS= read -r name; do
+        case $name in
+            'MintCam Source (internal)'|'MintCam Webcam') ;;
+            *)
+                printf 'The old MintCam setup shares the driver with %s. Close it before migration.\n' "$name" >&2
+                exit 1
+                ;;
+        esac
+    done <<< "$names"
+    modprobe -r v4l2loopback
+    found=()
+fi
+
+if (( ${#found[@]} == 0 )); then
+    number=21
+    while [[ -e /sys/class/video4linux/video$number || -e /dev/video$number ]]; do
+        number=$((number + 1))
+        if (( number > 63 )); then
+            printf '%s\n' 'No free video device number available.' >&2
+            exit 1
+        fi
+    done
+
+    if [[ -d /sys/module/v4l2loopback ]]; then
+        if ! command -v v4l2loopback-ctl >/dev/null ||
+           ! v4l2loopback-ctl add -n 'MintCam Webcam' -x 1 "/dev/video$number"; then
+            printf '%s\n' 'The loaded driver cannot add a webcam while running. Close virtual camera apps before reconfiguring it.' >&2
+            exit 1
+        fi
+    else
+        modprobe v4l2loopback devices=1 video_nr="$number" card_label='MintCam Webcam' exclusive_caps=1 max_buffers=4
+    fi
+    udevadm settle --timeout=10
+    mapfile -t found < <(webcam_nodes)
+fi
+
+if (( ${#found[@]} != 1 )); then
+    printf '%s\n' 'The MintCam Webcam device was not created.' >&2
+    exit 1
+fi
+if [[ $mode == --persist ]]; then
+    systemctl enable mintcam-webcam.service
+fi
+printf 'MintCam Webcam is ready at /dev/%s.\n' "${found[0]}"

@@ -1,3 +1,5 @@
+#[cfg(feature = "studio")]
+mod capture;
 mod device;
 mod diag;
 mod framing;
@@ -11,9 +13,11 @@ mod report;
 mod studio;
 #[cfg(feature = "studio")]
 mod tray;
-#[cfg(feature = "studio")]
-mod usb;
 mod webcam;
+#[cfg(feature = "studio")]
+mod wifi;
+#[cfg(feature = "studio")]
+mod wifi_window;
 
 use std::process::ExitCode;
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare the MintCam virtual webcam
+After=systemd-udevd.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/mintcam/setup-webcam --ensure
+
+[Install]
+WantedBy=multi-user.target

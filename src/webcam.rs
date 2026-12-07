@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SOURCE_NODE: &str = "/dev/video20";
-const WEBCAM_NODE: &str = "/dev/video21";
+const LEGACY_WEBCAM_NUMBER: u32 = 21;
 pub const PREVIEW_WIDTH: i32 = 640;
 pub const PREVIEW_HEIGHT: i32 = 360;
 const YUY2_FRAME_BYTES: usize = 1920 * 1080 * 2;
@@ -29,12 +29,16 @@ const OUTPUT_CAPS: &str =
 const LINUX_NONBLOCK: i32 = 0o4000;
 
 #[cfg(feature = "studio")]
+#[derive(Clone, Copy)]
 pub struct DesktopPipeline<'a> {
     pub video: Option<BorrowedFd<'a>>,
+    pub size: [i32; 2],
+    pub output: Option<u32>,
     pub requests: &'a mpsc::Receiver<String>,
     pub events: &'a mpsc::SyncSender<crate::studio::Event>,
     pub latest: &'a Mutex<Option<Vec<u8>>>,
     pub preview_enabled: &'a AtomicBool,
+    pub received_video: &'a AtomicBool,
 }
 
 struct LoopbackReader {
@@ -121,11 +125,11 @@ struct LoopbackWriter {
 }
 
 impl LoopbackWriter {
-    fn start(buffers: u32) -> Result<Self, String> {
+    fn start(number: u32, buffers: u32) -> Result<Self, String> {
         let mut child = Command::new("/usr/bin/v4l2-ctl")
             .args([
                 "--device",
-                WEBCAM_NODE,
+                &format!("/dev/video{number}"),
                 "--set-fmt-video-out=width=1920,height=1080,pixelformat=YUYV",
                 "--set-output-parm=30",
                 &format!("--stream-out-mmap={buffers}"),
@@ -219,8 +223,23 @@ fn check_device_label(number: u32, label: &str) -> Result<(), String> {
     }
 }
 
-pub fn check_output() -> Result<(), String> {
-    check_device_label(21, "MintCam Webcam")
+#[cfg(feature = "studio")]
+pub fn desktop_output() -> Result<u32, String> {
+    let outputs = fs::read_dir("/sys/class/video4linux")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok);
+    let mut matching = outputs.filter_map(|entry| {
+        let name = entry.file_name();
+        let number = name.to_str()?.strip_prefix("video")?.parse().ok()?;
+        check_device_label(number, "MintCam Webcam").ok()?;
+        Some(number)
+    });
+    match (matching.next(), matching.next()) {
+        (Some(number), None) => Ok(number),
+        (None, _) => Err("MintCam Webcam is missing. Run the webcam setup first.".into()),
+        _ => Err("More than one device is named MintCam Webcam. Keep one MintCam output.".into()),
+    }
 }
 
 fn usb_source(fd: i32) -> String {
@@ -287,13 +306,20 @@ impl<'a> DesktopPreview<'a> {
         }
         if !self.ready {
             let output_active = synthetic
-                || fs::read_to_string("/sys/class/video4linux/video21/format")
-                    .is_ok_and(|format| !format.trim().is_empty());
+                || self.desktop.output.is_some_and(|number| {
+                    fs::read_to_string(format!("/sys/class/video4linux/video{number}/format"))
+                        .is_ok_and(|format| !format.trim().is_empty())
+                });
             if self.got_frame && output_active {
                 self.ready = true;
-                let _ = self.desktop.events.try_send(crate::studio::Event::Ready);
+                let _ = self
+                    .desktop
+                    .events
+                    .try_send(crate::studio::Event::Ready(self.desktop.size));
             } else if self.started.elapsed() > Duration::from_secs(9) {
-                return Err("The webcam did not become active. Check /dev/video21.".into());
+                return Err(
+                    "The webcam did not become active. Check the MintCam Webcam device.".into(),
+                );
             }
         }
         Ok(())
@@ -366,8 +392,15 @@ fn run_pipeline(
     let desktop_preview = false;
     let preview = stdout_preview || desktop_preview;
     let use_read = usb_fd.is_none() && !synthetic && loopback_buffer_count(20).is_some();
-    let size = if usb_fd.is_some() {
-        [1920, 1080]
+    #[cfg(feature = "studio")]
+    let phone_size = desktop
+        .as_ref()
+        .filter(|desktop| desktop.video.is_some())
+        .map(|desktop| desktop.size);
+    #[cfg(not(feature = "studio"))]
+    let phone_size: Option<[i32; 2]> = None;
+    let size = if let Some(size) = phone_size {
+        size
     } else if synthetic {
         [640, 360]
     } else {
@@ -394,18 +427,25 @@ fn run_pipeline(
     let sink = if synthetic {
         "fakesink name=output sync=false".to_owned()
     } else {
-        check_output()?;
-        if let Some(buffers) = loopback_buffer_count(21) {
+        #[cfg(feature = "studio")]
+        let number = desktop
+            .as_ref()
+            .and_then(|desktop| desktop.output)
+            .unwrap_or(LEGACY_WEBCAM_NUMBER);
+        #[cfg(not(feature = "studio"))]
+        let number = LEGACY_WEBCAM_NUMBER;
+        check_device_label(number, "MintCam Webcam")?;
+        if let Some(buffers) = loopback_buffer_count(number) {
             status(
                 preview,
                 format!("Using the V4L2 writer with {buffers} buffers."),
             );
-            let output = LoopbackWriter::start(buffers)?;
+            let output = LoopbackWriter::start(number, buffers)?;
             let sink = output.sink()?;
             writer = Some(output);
             sink
         } else {
-            format!("v4l2sink name=output device={WEBCAM_NODE} io-mode=mmap sync=false")
+            format!("v4l2sink name=output device=/dev/video{number} io-mode=mmap sync=false")
         }
     };
     let mut profile = Profile::new([width, height]);
@@ -564,6 +604,12 @@ fn run_pipeline(
         }
         let elapsed = started.elapsed().as_millis() as u64;
         let last_frame = last_frame_ms.load(Ordering::Relaxed);
+        #[cfg(feature = "studio")]
+        if last_frame != 0 {
+            if let Some(desktop) = &desktop {
+                desktop.received_video.store(true, Ordering::Relaxed);
+            }
+        }
         if last_frame == 0 && elapsed > 8_000 {
             break Err("No frames arrived from the source in eight seconds.".into());
         }
@@ -728,7 +774,7 @@ mod tests {
         gst::init().unwrap();
         let (stream, source) = UnixStream::pair().unwrap();
         let generator = gst::parse::launch(&format!(
-            "videotestsrc is-live=true num-buffers=180 ! video/x-raw,format=I420,width=1920,height=1080,framerate=30/1 \
+            "videotestsrc is-live=true num-buffers=180 ! video/x-raw,format=I420,width=1280,height=720,framerate=30/1 \
              ! x264enc tune=zerolatency speed-preset=ultrafast ! video/x-h264,stream-format=byte-stream \
              ! fdsink sync=false fd={}",
             source.as_raw_fd()
@@ -738,20 +784,25 @@ mod tests {
         let (events, state) = mpsc::sync_channel(4);
         let latest = Mutex::new(None);
         let preview_enabled = AtomicBool::new(true);
+        let received_video = AtomicBool::new(false);
         generator.set_state(gst::State::Playing).unwrap();
         thread::scope(|scope| {
             let preview_enabled = &preview_enabled;
             let latest_slot = &latest;
+            let received_video = &received_video;
             let run = scope.spawn(move || {
                 run_pipeline(
                     true,
                     false,
                     Some(DesktopPipeline {
                         video: Some(stream.as_fd()),
+                        size: [1280, 720],
+                        output: None,
                         requests: &requests,
                         events: &events,
                         latest: latest_slot,
                         preview_enabled,
+                        received_video,
                     }),
                     #[cfg(feature = "recording-tests")]
                     None,
@@ -763,7 +814,7 @@ mod tests {
             let result = run.join().unwrap();
             generator.set_state(gst::State::Null).unwrap();
             assert_eq!(result, Ok(()));
-            assert!(matches!(ready, Ok(Event::Ready)));
+            assert!(matches!(ready, Ok(Event::Ready([1280, 720]))));
             assert_eq!(
                 frame_size,
                 Some((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize)

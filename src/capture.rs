@@ -1,4 +1,5 @@
-use crate::{device, process};
+use crate::device::{self, ADB};
+use crate::{process, wifi};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -8,7 +9,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const ADB: &str = "/usr/bin/adb";
 const VERSION: &str = "5.0.1";
 const SERVER_DIGEST: &str = "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536";
 
@@ -23,11 +23,22 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(project: &Path, camera: &str) -> Result<(Self, TcpListener), String> {
-        if !matches!(camera, "0" | "1") {
-            return Err("Select a Redmi camera in MintCam.".into());
+    pub fn start(
+        project: &Path,
+        camera: &str,
+        size: [i32; 2],
+        wifi: Option<&wifi::Target>,
+    ) -> Result<(Self, TcpListener), String> {
+        if !matches!(camera, "back" | "front") {
+            return Err("Select a phone camera in MintCam.".into());
         }
-        let server = project.join(".local/scrcpy-linux-x86_64-v5.0.1/scrcpy-server");
+        let installed = Path::new("/usr/share/mintcam/scrcpy-server");
+        let local = project.join(".local/scrcpy-linux-x86_64-v5.0.1/scrcpy-server");
+        let server = if installed.is_file() {
+            installed
+        } else {
+            &local
+        };
         let server = server.to_str().ok_or("Invalid scrcpy server path.")?;
         let verified = process::run("/usr/bin/sha256sum", &["--", server], 5).is_ok_and(|reply| {
             reply.code == 0 && reply.stdout.split_whitespace().next() == Some(SERVER_DIGEST)
@@ -35,11 +46,17 @@ impl Capture {
         if !verified {
             return Err("Run ./scripts/setup-scrcpy to install the verified scrcpy server.".into());
         }
-        let serial = adb(
-            &["-d", "get-serialno"],
-            "Connect and authorize one USB Redmi",
-        )?;
-        let serial = serial.trim();
+        let serial = if let Some(target) = wifi {
+            wifi::connect(target)?
+        } else {
+            adb(
+                &["-d", "get-serialno"],
+                "Connect and authorize one USB phone",
+            )?
+            .trim()
+            .to_owned()
+        };
+        let serial = serial.as_str();
         device::selected(serial)?;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -65,6 +82,8 @@ impl Capture {
             log: Vec::new(),
             error: Arc::default(),
         };
+        let [width, height] = size;
+        let bitrate = if width >= 1920 { "16000000" } else { "8000000" };
         adb(
             &[
                 "-s",
@@ -74,7 +93,7 @@ impl Capture {
                 &capture.reverse,
                 &format!("tcp:{port}"),
             ],
-            "Cannot create the USB video tunnel",
+            "Cannot create the phone video tunnel",
         )?;
         capture.published = true;
         adb(
@@ -98,15 +117,15 @@ impl Capture {
                 &format!("scid={id}"),
                 "log_level=info",
                 "video_source=camera",
-                &format!("camera_id={camera}"),
-                "camera_size=1920x1080",
+                &format!("camera_facing={camera}"),
+                &format!("camera_size={width}x{height}"),
                 "camera_fps=30",
-                "video_bit_rate=16000000",
+                &format!("video_bit_rate={bitrate}"),
                 "video_codec=h264",
                 "audio=false",
                 "control=false",
                 "raw_stream=true",
-                "cleanup=false",
+                "cleanup=true",
                 "power_on=false",
                 "downsize_on_error=false",
             ])
@@ -147,7 +166,7 @@ impl Capture {
                 Err(error) => return Err(format!("Cannot receive the phone stream: {error}")),
             }
             if Instant::now() >= deadline {
-                return Err("The phone did not connect to MintCam's USB video socket.".into());
+                return Err("The phone did not connect to MintCam's video socket.".into());
             }
             thread::sleep(Duration::from_millis(50));
         }
