@@ -2,4 +2,8 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd -- "$root"
-exec ./target/debug/mintcam gui "$@"
+export MINTCAM_SERVER_DIR="${MINTCAM_SERVER_DIR:-$root/.local/scrcpy-linux-x86_64-v5.0.1}"
+if [[ -z ${CARGO_HOME:-} && -d $root/.local/cargo/registry ]]; then
+    export CARGO_HOME="$root/.local/cargo"
+fi
+exec cargo run --locked -- gui "$@"

@@ -9,13 +9,13 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
 fi
 
 version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
-server=.local/scrcpy-linux-x86_64-v5.0.1
+server=${MINTCAM_SERVER_DIR:-$root/.local/scrcpy-linux-x86_64-v5.0.1}
 digest=764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
 if ! printf '%s  %s\n' "$digest" "$server/scrcpy-server" | sha256sum --status --check; then
     printf '%s\n' 'Install the verified server with ./scripts/setup-scrcpy first.' >&2
     exit 1
 fi
-cargo build --release --locked --features studio
+cargo build --release --locked
 
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
@@ -25,7 +25,6 @@ install -Dm644 packaging/local.mintcam.Studio.desktop "$stage/usr/share/applicat
 install -Dm644 packaging/mintcam-webcam.service "$stage/usr/lib/systemd/system/mintcam-webcam.service"
 install -Dm644 "$server/scrcpy-server" "$stage/usr/share/mintcam/scrcpy-server"
 install -Dm644 "$server/LICENSE" "$stage/usr/share/doc/mintcam/scrcpy-LICENSE"
-install -Dm644 README.md "$stage/usr/share/doc/mintcam/README.md"
 
 mkdir -- "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<CONTROL
@@ -49,7 +48,8 @@ fi
 PRERM
 chmod 755 "$stage/DEBIAN/prerm"
 
-mkdir -p -- dist
-output="dist/mintcam_${version}_amd64.deb"
+output_dir=${MINTCAM_PACKAGE_DIR:-$root/dist}
+mkdir -p -- "$output_dir"
+output="$output_dir/mintcam_${version}_amd64.deb"
 dpkg-deb --root-owner-group --build "$stage" "$output"
 printf 'Built %s\n' "$output"

@@ -1,4 +1,4 @@
-use crate::wifi::{self, Discovery, Target};
+use crate::adb::wifi::{self, Discovery, Target};
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;

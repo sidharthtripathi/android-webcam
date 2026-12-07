@@ -8,7 +8,7 @@ archive=$release.tar.gz
 digest=9f969d30cc574816077edecda65719c1c70b0aee1df1ba5fa00779ac07b8fd6e
 fingerprint=456958E85A185DD5C2D1E4E80C822B298461FA03
 origin=https://github.com/Genymobile/scrcpy/releases/download/v5.0.1
-destination=$root/.local/$release
+destination=${MINTCAM_SERVER_DIR:-$root/.local/$release}
 
 if [[ $(uname -m) != x86_64 || $(uname -s) != Linux ]]; then
     printf 'This release is for Linux x86_64.\n' >&2
@@ -18,8 +18,11 @@ if [[ -e $destination || -L $destination ]]; then
     printf 'Release directory already exists: %s\n' "$destination" >&2
     exit 1
 fi
-mkdir -p -- "$root/.local"
-stage=$(mktemp -d -- "$root/.local/scrcpy-download.XXXXXXXX")
+destination_parent=$(dirname -- "$destination")
+mkdir -p -- "$destination_parent"
+destination_parent=$(cd -- "$destination_parent" && pwd)
+destination=$destination_parent/$(basename -- "$destination")
+stage=$(mktemp -d -- "$destination_parent/scrcpy-download.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cd -- "$stage"
 
@@ -45,11 +48,10 @@ awk -v file="$archive" -v expected="$digest" \
      END { exit matches != 1 }' SHA256SUMS.txt
 printf '%s  %s\n' "$digest" "$archive" | sha256sum --strict --check
 
-tar --no-same-owner --no-same-permissions -xzf "$archive"
-test -x "$release/scrcpy"
-test -f "$release/scrcpy-server"
+tar --no-same-owner --no-same-permissions -xzf "$archive" -- \
+    "$release/scrcpy-server" "$release/LICENSE"
+test -f "$release/scrcpy-server" && test -f "$release/LICENSE"
 printf 'Official signature and archive digest verified.\n'
-timeout 10s "$stage/$release/scrcpy" --version
 mv -nT -- "$release" "$destination"
 test ! -e "$release"
-printf 'Verified scrcpy path: %s/scrcpy\n' "$destination"
+printf 'Verified scrcpy server: %s/scrcpy-server\n' "$destination"

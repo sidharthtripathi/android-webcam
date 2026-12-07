@@ -6,15 +6,37 @@ pub struct Framing {
     pub fill: [i32; 4],
 }
 
-pub const COMMANDS: &str =
-    "crop X Y WIDTH HEIGHT | rotate 0/90/180/270 | flip horizontal/vertical/both/off | fit | fill | reset | quit";
+#[derive(Clone, Copy)]
+pub enum Rotation {
+    None,
+    Clockwise,
+    HalfTurn,
+    Counterclockwise,
+}
+
+#[derive(Clone, Copy)]
+pub enum Flip {
+    None,
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+#[derive(Clone, Copy)]
+pub enum Update {
+    Crop([i32; 4]),
+    Rotate(Rotation),
+    Flip(Flip),
+    Fill(bool),
+    Reset,
+}
 
 #[derive(Clone, Copy)]
 pub struct Profile {
     source: [i32; 2],
     crop: [i32; 4],
-    rotation: u16,
-    flip: &'static str,
+    rotation: Rotation,
+    flip: Flip,
     fill: bool,
 }
 
@@ -23,17 +45,15 @@ impl Profile {
         Self {
             source: [width, height],
             crop: [0, 0, width, height],
-            rotation: 0,
-            flip: "identity",
+            rotation: Rotation::None,
+            flip: Flip::None,
             fill: false,
         }
     }
 
-    pub fn update(&mut self, input: &str) -> Result<Framing, &'static str> {
-        let words: Vec<_> = input.split_whitespace().take(6).collect();
-        match words.as_slice() {
-            ["crop", x, y, w, h] => {
-                let [x, y, w, h] = [x, y, w, h].map(|value| value.parse::<i32>().unwrap_or(-1));
+    pub fn update(&mut self, update: Update) -> Result<Framing, &'static str> {
+        match update {
+            Update::Crop(crop @ [x, y, w, h]) => {
                 let [width, height] = self.source;
                 if x < 0
                     || y < 0
@@ -41,36 +61,18 @@ impl Profile {
                     || h < 2
                     || x.checked_add(w).map_or(true, |right| right > width)
                     || y.checked_add(h).map_or(true, |bottom| bottom > height)
-                    || [x, y, w, h].iter().any(|value| value % 2 != 0)
+                    || crop.iter().any(|value| value % 2 != 0)
                 {
                     return Err(
                         "Use a crop inside the source with even coordinates and dimensions.",
                     );
                 }
-                self.crop = [x, y, w, h];
+                self.crop = crop;
             }
-            ["rotate", angle] => {
-                self.rotation = match *angle {
-                    "0" => 0,
-                    "90" => 90,
-                    "180" => 180,
-                    "270" => 270,
-                    _ => return Err("Choose a rotation of 0, 90, 180, or 270 degrees."),
-                };
-            }
-            ["flip", axis] => {
-                self.flip = match *axis {
-                    "horizontal" => "horiz",
-                    "vertical" => "vert",
-                    "both" => "180",
-                    "off" => "identity",
-                    _ => return Err("Choose horizontal, vertical, both, or off."),
-                };
-            }
-            ["fit"] => self.fill = false,
-            ["fill"] => self.fill = true,
-            ["reset"] => *self = Self::new(self.source),
-            _ => return Err(COMMANDS),
+            Update::Rotate(rotation) => self.rotation = rotation,
+            Update::Flip(flip) => self.flip = flip,
+            Update::Fill(fill) => self.fill = fill,
+            Update::Reset => *self = Self::new(self.source),
         }
         Ok(self.framing())
     }
@@ -78,14 +80,14 @@ impl Profile {
     fn framing(self) -> Framing {
         let [x, y, width, height] = self.crop;
         let [rotated_w, rotated_h] = match self.rotation {
-            90 | 270 => [height, width],
+            Rotation::Clockwise | Rotation::Counterclockwise => [height, width],
             _ => [width, height],
         };
         let rotation = match self.rotation {
-            90 => "90r",
-            180 => "180",
-            270 => "90l",
-            _ => "identity",
+            Rotation::Clockwise => "90r",
+            Rotation::HalfTurn => "180",
+            Rotation::Counterclockwise => "90l",
+            Rotation::None => "identity",
         };
         let fill = if self.fill {
             centered_fill(rotated_w, rotated_h)
@@ -100,7 +102,12 @@ impl Profile {
                 self.source[1] - y - height,
             ],
             rotation,
-            flip: self.flip,
+            flip: match self.flip {
+                Flip::None => "identity",
+                Flip::Horizontal => "horiz",
+                Flip::Vertical => "vert",
+                Flip::Both => "180",
+            },
             fill,
         }
     }
@@ -125,10 +132,15 @@ mod tests {
     #[test]
     fn validates_chroma_alignment_and_source_bounds() {
         let mut profile = Profile::new([1920, 1080]);
-        assert!(profile.update("crop 1 0 1920 1080").is_err());
-        assert!(profile.update("crop 2 0 2147483646 1080").is_err());
+        assert!(profile.update(Update::Crop([1, 0, 1920, 1080])).is_err());
+        assert!(profile
+            .update(Update::Crop([2, 0, 2147483646, 1080]))
+            .is_err());
         assert_eq!(
-            profile.update("crop 10 12 1000 500").unwrap().crop,
+            profile
+                .update(Update::Crop([10, 12, 1000, 500]))
+                .unwrap()
+                .crop,
             [10, 910, 12, 568]
         );
     }
@@ -136,12 +148,15 @@ mod tests {
     #[test]
     fn fill_uses_rotated_dimensions_and_reset_restores_fit() {
         let mut profile = Profile::new([1920, 1080]);
-        profile.update("rotate 90").unwrap();
-        let fill = profile.update("fill").unwrap();
+        profile.update(Update::Rotate(Rotation::Clockwise)).unwrap();
+        let fill = profile.update(Update::Fill(true)).unwrap();
         assert_eq!(fill.rotation, "90r");
         assert_eq!(fill.fill, [0, 0, 656, 658]);
-        assert_eq!(profile.update("flip both").unwrap().flip, "180");
-        let reset = profile.update("reset").unwrap();
+        assert_eq!(
+            profile.update(Update::Flip(Flip::Both)).unwrap().flip,
+            "180"
+        );
+        let reset = profile.update(Update::Reset).unwrap();
         assert_eq!(reset.crop, [0; 4]);
         assert_eq!(reset.fill, [0; 4]);
         assert_eq!(reset.flip, "identity");

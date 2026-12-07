@@ -1,4 +1,4 @@
-use crate::device::{self, ADB};
+use crate::adb::{self, ADB};
 use crate::process;
 use std::net::SocketAddr;
 use std::thread;
@@ -182,7 +182,7 @@ fn summarize(services: &[Service], mut connected: Vec<(String, Option<String>)>)
 }
 
 pub fn discover() -> Discovery {
-    let connected = device::authorized_network_devices().unwrap_or_default();
+    let connected = adb::authorized_network_devices().unwrap_or_default();
     summarize(&services(), connected)
 }
 
@@ -207,7 +207,7 @@ pub fn pair(endpoint: SocketAddr, code: &str) -> Result<(), String> {
 pub fn connect(target: &Target) -> Result<String, String> {
     let endpoint = match target {
         Target::Connected(serial) => {
-            device::selected(serial)
+            adb::selected(serial)
                 .map_err(|_| "The phone disconnected. Refresh the Wi-Fi list and try again.")?;
             return Ok(serial.to_owned());
         }
@@ -221,7 +221,7 @@ pub fn connect(target: &Target) -> Result<String, String> {
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if device::selected(&address).is_ok() {
+        if adb::selected(&address).is_ok() {
             return Ok(address);
         }
         if result.code != 0 || Instant::now() >= deadline {

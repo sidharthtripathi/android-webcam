@@ -1,22 +1,22 @@
-use crate::capture::Capture;
-use crate::webcam::{self, DesktopPipeline};
+use crate::adb::wifi;
+use crate::capture::{CameraFacing, Capture};
+use crate::media::framing::Update;
+use crate::media::{self, Device, Pipeline, Source};
 use std::fs;
 use std::os::fd::AsFd;
-use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::thread;
 
-pub use crate::webcam::{PREVIEW_HEIGHT, PREVIEW_WIDTH};
+pub use crate::media::{PREVIEW_HEIGHT, PREVIEW_WIDTH};
 
 pub struct Options {
-    pub project: PathBuf,
-    pub camera: String,
+    pub camera: CameraFacing,
     pub synthetic: bool,
     pub preview: bool,
-    pub wifi: Option<crate::wifi::Target>,
+    pub wifi: Option<wifi::Target>,
 }
 
 pub enum Event {
@@ -26,10 +26,23 @@ pub enum Event {
 }
 
 pub struct Session {
-    pub commands: mpsc::SyncSender<String>,
+    pub commands: mpsc::SyncSender<Update>,
     pub events: mpsc::Receiver<Event>,
     pub frame: Arc<Mutex<Option<Vec<u8>>>>,
     pub preview: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+impl Session {
+    pub fn stop(&self) {
+        self.stop_requested.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub fn start(options: Options) -> Session {
@@ -39,29 +52,27 @@ pub fn start(options: Options) -> Session {
     let latest = Arc::clone(&frame);
     let preview = Arc::new(AtomicBool::new(options.preview));
     let preview_worker = Arc::clone(&preview);
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stop_requested);
     thread::spawn(move || {
         let received_video = AtomicBool::new(false);
-        let desktop = DesktopPipeline {
-            video: None,
+        let desktop = Pipeline {
+            source: Source::Pattern,
             size: [640, 360],
             output: None,
             requests: &requests,
+            stop_requested: &stop,
             events: &events,
             latest: &latest,
             preview_enabled: &preview_worker,
             received_video: &received_video,
         };
         let result = if options.synthetic {
-            webcam::run_desktop(desktop)
+            media::run(desktop)
         } else {
             let result = run_camera(&options, desktop);
             if let Err(error) = &result {
-                let evidence = options.project.join("evidence");
-                let directory = if evidence.is_dir() {
-                    evidence
-                } else {
-                    gtk4::glib::user_cache_dir().join("mintcam")
-                };
+                let directory = gtk4::glib::user_cache_dir().join("mintcam");
                 let _ = fs::create_dir_all(&directory)
                     .and_then(|()| fs::write(directory.join("studio-webcam-error.txt"), error));
             }
@@ -74,46 +85,35 @@ pub fn start(options: Options) -> Session {
         events: messages,
         frame,
         preview,
+        stop_requested,
     }
 }
 
-fn run_camera(options: &Options, desktop: DesktopPipeline<'_>) -> Result<(), String> {
-    let output = webcam::desktop_output()?;
-    let first = DesktopPipeline {
+fn run_camera(options: &Options, desktop: Pipeline<'_>) -> Result<(), String> {
+    let output = Device::find()?;
+    let first = Pipeline {
         size: [1920, 1080],
         output: Some(output),
         ..desktop
     };
-    let (capture, listener) = Capture::start(
-        &options.project,
-        &options.camera,
-        first.size,
-        options.wifi.as_ref(),
-    )?;
+    let (capture, listener) = Capture::start(options.camera, first.size, options.wifi.as_ref())?;
     let first_error = match run_capture(capture, listener, first) {
         Ok(()) => return Ok(()),
         Err(error) if desktop.received_video.load(Ordering::Relaxed) => return Err(error),
         Err(error) => error,
     };
-    match desktop.requests.try_recv() {
-        Ok(command) if command == "quit" => return Ok(()),
-        Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-        _ => (),
+    if desktop.stop_requested.load(Ordering::Relaxed) {
+        return Ok(());
     }
     let _ = desktop.events.try_send(Event::Status(
         "The phone did not start at 1080p. Trying 720p…".into(),
     ));
-    let fallback = DesktopPipeline {
+    let fallback = Pipeline {
         size: [1280, 720],
         ..first
     };
-    let result = Capture::start(
-        &options.project,
-        &options.camera,
-        fallback.size,
-        options.wifi.as_ref(),
-    )
-    .and_then(|(capture, listener)| run_capture(capture, listener, fallback));
+    let result = Capture::start(options.camera, fallback.size, options.wifi.as_ref())
+        .and_then(|(capture, listener)| run_capture(capture, listener, fallback));
     result.map_err(|error| {
         format!("1080p startup failed: {first_error}\n720p startup failed: {error}")
     })
@@ -122,13 +122,13 @@ fn run_camera(options: &Options, desktop: DesktopPipeline<'_>) -> Result<(), Str
 fn run_capture(
     mut capture: Capture,
     listener: std::net::TcpListener,
-    desktop: DesktopPipeline<'_>,
+    desktop: Pipeline<'_>,
 ) -> Result<(), String> {
-    let result = match capture.accept(&listener, desktop.requests) {
+    let result = match capture.accept(&listener, desktop.stop_requested) {
         Ok(Some(stream)) => {
             drop(listener);
-            webcam::run_desktop(DesktopPipeline {
-                video: Some(stream.as_fd()),
+            media::run(Pipeline {
+                source: Source::Phone(stream.as_fd()),
                 ..desktop
             })
         }
@@ -157,8 +157,7 @@ mod tests {
     #[test]
     fn synthetic_preview_can_start_hidden_resume_and_stop() {
         let session = start(Options {
-            project: PathBuf::new(),
-            camera: String::new(),
+            camera: CameraFacing::Rear,
             synthetic: true,
             preview: false,
             wifi: None,
@@ -181,7 +180,7 @@ mod tests {
 
         session.preview.store(true, Ordering::Relaxed);
         wait_for_frame(&session);
-        session.commands.send("quit".into()).unwrap();
+        session.stop();
         assert!(matches!(
             session.events.recv_timeout(Duration::from_secs(7)),
             Ok(Event::Ended(Ok(())))

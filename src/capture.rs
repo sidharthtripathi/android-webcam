@@ -1,16 +1,25 @@
-use crate::device::{self, ADB};
-use crate::{process, wifi};
+use crate::adb::{self, wifi, ADB};
+use crate::process;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = "5.0.1";
 const SERVER_DIGEST: &str = "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536";
+
+#[derive(Clone, Copy)]
+pub enum CameraFacing {
+    Rear,
+    Front,
+}
 
 pub struct Capture {
     serial: String,
@@ -24,28 +33,17 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(
-        project: &Path,
-        camera: &str,
+        camera: CameraFacing,
         size: [i32; 2],
         wifi: Option<&wifi::Target>,
     ) -> Result<(Self, TcpListener), String> {
-        if !matches!(camera, "back" | "front") {
-            return Err("Select a phone camera in MintCam.".into());
-        }
-        let installed = Path::new("/usr/share/mintcam/scrcpy-server");
-        let local = project.join(".local/scrcpy-linux-x86_64-v5.0.1/scrcpy-server");
-        let server = if installed.is_file() {
-            installed
-        } else {
-            &local
+        let camera = match camera {
+            CameraFacing::Rear => "back",
+            CameraFacing::Front => "front",
         };
+        let server = server_path();
         let server = server.to_str().ok_or("Invalid scrcpy server path.")?;
-        let verified = process::run("/usr/bin/sha256sum", &["--", server], 5).is_ok_and(|reply| {
-            reply.code == 0 && reply.stdout.split_whitespace().next() == Some(SERVER_DIGEST)
-        });
-        if !verified {
-            return Err("Run ./scripts/setup-scrcpy to install the verified scrcpy server.".into());
-        }
+        verify_server(server)?;
         let serial = if let Some(target) = wifi {
             wifi::connect(target)?
         } else {
@@ -57,7 +55,7 @@ impl Capture {
             .to_owned()
         };
         let serial = serial.as_str();
-        device::selected(serial)?;
+        adb::selected(serial)?;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|error| format!("Cannot bind MintCam's local video socket: {error}"))?;
@@ -147,15 +145,13 @@ impl Capture {
     pub fn accept(
         &mut self,
         listener: &TcpListener,
-        requests: &mpsc::Receiver<String>,
+        stop_requested: &AtomicBool,
     ) -> Result<Option<TcpStream>, String> {
         let deadline = Instant::now() + Duration::from_secs(9);
         let child = self.child.as_mut().expect("running capture");
         loop {
-            match requests.try_recv() {
-                Ok(command) if command == "quit" => return Ok(None),
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
-                _ => (),
+            if stop_requested.load(Ordering::Relaxed) {
+                return Ok(None);
             }
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                 return Err(format!("Phone capture stopped during startup ({status})."));
@@ -227,6 +223,24 @@ impl Capture {
                 "Could not remove MintCam's temporary phone server",
             );
         }
+    }
+}
+
+fn server_path() -> PathBuf {
+    if let Some(directory) = std::env::var_os("MINTCAM_SERVER_DIR") {
+        return PathBuf::from(directory).join("scrcpy-server");
+    }
+    PathBuf::from("/usr/share/mintcam/scrcpy-server")
+}
+
+fn verify_server(path: &str) -> Result<(), String> {
+    let verified = process::run("/usr/bin/sha256sum", &["--", path], 5).is_ok_and(|reply| {
+        reply.code == 0 && reply.stdout.split_whitespace().next() == Some(SERVER_DIGEST)
+    });
+    if verified {
+        Ok(())
+    } else {
+        Err("The verified scrcpy server is missing. Install MintCam or run scripts/setup-scrcpy from the source checkout.".into())
     }
 }
 

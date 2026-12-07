@@ -26,8 +26,6 @@ pub fn run_with_input(
         .arg(program)
         .args(args)
         .env("LC_ALL", "C")
-        .env("ADB", "/usr/bin/adb")
-        .env_remove("SCRCPY_SERVER_PATH")
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -87,7 +85,6 @@ fn read_capped(mut input: impl Read) -> io::Result<(String, bool)> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "studio")]
     #[test]
     fn writes_short_input_and_closes_stdin() {
         let data = b"123456\n";

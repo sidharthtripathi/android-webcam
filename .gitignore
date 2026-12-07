@@ -4,5 +4,5 @@
 /.agents/
 /.aws/
 /.codex/
-/Discord.deb
+/*.deb
 /dist/
