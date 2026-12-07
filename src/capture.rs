@@ -47,12 +47,7 @@ impl Capture {
         let serial = if let Some(target) = wifi {
             wifi::connect(target)?
         } else {
-            adb(
-                &["-d", "get-serialno"],
-                "Connect and authorize one USB phone",
-            )?
-            .trim()
-            .to_owned()
+            adb::usb_serial()?
         };
         let serial = serial.as_str();
         adb::selected(serial)?;
@@ -99,7 +94,7 @@ impl Capture {
             "Cannot send the server to the phone",
         )?;
         // ADB shell combines its arguments on Android. Every remote argument below
-        // is fixed, generated as hex, or validated as one of the two camera IDs.
+        // is fixed, generated locally, or selected from the two facing directions.
         let mut child = Command::new(ADB)
             .args([
                 "-s",
@@ -240,7 +235,7 @@ fn verify_server(path: &str) -> Result<(), String> {
     if verified {
         Ok(())
     } else {
-        Err("The verified scrcpy server is missing. Install MintCam or run scripts/setup-scrcpy from the source checkout.".into())
+        Err("The phone camera component is missing or damaged. Reinstall MintCam.".into())
     }
 }
 

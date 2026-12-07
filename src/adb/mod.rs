@@ -4,6 +4,30 @@ use crate::process;
 
 pub const ADB: &str = "/usr/bin/adb";
 
+pub fn usb_serial() -> Result<String, String> {
+    let output = process::run(ADB, &["-d", "get-serialno"], 5)
+        .map_err(|_| "Android USB support is unavailable. Try reinstalling MintCam.")?;
+    usb_serial_from(output)
+}
+
+fn usb_serial_from(output: process::Output) -> Result<String, String> {
+    let serial = output.stdout.trim();
+    if output.code == 0 && !output.truncated && !serial.is_empty() && serial != "unknown" {
+        return Ok(serial.to_owned());
+    }
+    let detail = output.stderr.to_ascii_lowercase();
+    let message = if detail.contains("unauthorized") {
+        "Unlock your phone, tap Allow USB debugging, then click Start USB again."
+    } else if detail.contains("more than one") {
+        "Leave only the phone you want to use connected by USB, then try again."
+    } else if detail.contains("offline") || detail.contains("permission") {
+        "Unlock your phone, reconnect the USB cable, and approve USB debugging if asked."
+    } else {
+        "Connect your phone with a USB data cable, turn on USB debugging, and try again."
+    };
+    Err(message.into())
+}
+
 fn entries(output: &str) -> impl Iterator<Item = (&str, &str, impl Iterator<Item = &str>)> {
     output
         .lines()
@@ -42,7 +66,7 @@ fn device_list() -> Result<String, String> {
         .map_err(|_| "Could not start ADB discovery.".to_owned())?;
     if output.code != 0 || output.truncated {
         return Err(format!(
-            "ADB discovery unavailable (exit {}). Run adb devices -l locally for details.",
+            "Could not load the phone list (ADB exit {}). Reopen MintCam and try again.",
             output.code
         ));
     }
@@ -75,13 +99,19 @@ pub fn devices() -> Result<(), String> {
 
 pub fn selected(serial: &str) -> Result<(), String> {
     if serial.is_empty() || serial.starts_with('-') || serial.chars().any(char::is_whitespace) {
-        return Err("Provide the exact serial from adb devices -l.".into());
+        return Err("MintCam could not identify the selected phone.".into());
     }
     let output = device_list()?;
     let mut matches = parse_devices(&output).filter(|(candidate, _)| *candidate == serial);
     match (matches.next(), matches.next()) {
         (Some((_, "device")), None) => Ok(()),
-        (Some((_, state)), None) => Err(format!("Selected device is {}.", public_state(state))),
+        (Some((_, "unauthorized")), None) => {
+            Err("Unlock your phone and approve debugging access, then try again.".into())
+        }
+        (Some((_, state)), None) => Err(format!(
+            "The selected phone is {}. Reconnect and try again.",
+            public_state(state)
+        )),
         (None, _) => Err("Selected device is absent from the ADB list.".into()),
         _ => Err("Selected serial is ambiguous.".into()),
     }
@@ -102,5 +132,16 @@ mod tests {
                 ("serial-b", "device")
             ]
         );
+    }
+
+    #[test]
+    fn usb_authorization_failure_gives_phone_side_instructions() {
+        let result = usb_serial_from(process::Output {
+            code: 1,
+            stdout: String::new(),
+            stderr: "adb: device unauthorized.".into(),
+            truncated: false,
+        });
+        assert!(result.unwrap_err().contains("tap Allow USB debugging"));
     }
 }

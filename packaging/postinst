@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    unit=mintcam-webcam.service
+    deb-systemd-helper unmask "$unit" >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled "$unit"; then
+        deb-systemd-helper enable "$unit" >/dev/null || true
+    else
+        deb-systemd-helper update-state "$unit" >/dev/null || true
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if ! deb-systemd-invoke start "$unit" >/dev/null; then
+            printf '%s\n' 'MintCam installed. The webcam could not be prepared. Open MintCam to retry setup.' >&2
+        fi
+    fi
+fi

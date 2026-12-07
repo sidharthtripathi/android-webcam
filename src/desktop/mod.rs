@@ -83,9 +83,8 @@ fn build(application: &gtk::Application, synthetic: bool) {
     let hide = gtk::Button::with_label("Hide to tray");
     hide.set_visible(false);
     toolbar.pack_end(&hide);
-    let setup = gtk::Button::with_label("Set up webcam");
-    setup
-        .set_visible(!synthetic && std::path::Path::new("/usr/lib/mintcam/setup-webcam").is_file());
+    let setup = gtk::Button::with_label("Repair webcam");
+    setup.set_visible(false);
     toolbar.pack_end(&setup);
     window.set_titlebar(Some(&toolbar));
 
@@ -128,7 +127,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
     let placeholder = gtk::Label::new(Some(if synthetic {
         "Start the test preview"
     } else {
-        "Connect a phone by USB or select Wi-Fi"
+        "Connect your phone by USB, enable USB debugging, and click Start USB. For a wireless connection, choose Wi-Fi."
     }));
     overlay.add_overlay(&placeholder);
     let selection = gtk::DrawingArea::new();
@@ -190,6 +189,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
         closed: Cell::new(false),
         synthetic,
     });
+    view.refresh_repair_button();
 
     let weak = Rc::downgrade(&view);
     view.stop.connect_clicked(move |_| {
@@ -218,6 +218,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
                 view.setup.set_sensitive(true);
                 view.start.set_sensitive(true);
                 view.wifi.set_sensitive(true);
+                view.refresh_repair_button();
                 let message = match setup {
                     Ok(Ok(output)) if output.code == 0 => {
                         "Webcam ready. Choose USB or Wi-Fi.".into()
@@ -382,6 +383,14 @@ fn build(application: &gtk::Application, synthetic: bool) {
 }
 
 impl View {
+    fn refresh_repair_button(&self) {
+        self.setup.set_visible(
+            !self.synthetic
+                && std::path::Path::new("/usr/lib/mintcam/setup-webcam").is_file()
+                && crate::media::Device::find().is_err(),
+        );
+    }
+
     fn update_preview(&self) {
         let enabled = self.preview.is_active() && self.window.is_visible();
         self.preview_area.set_visible(self.preview.is_active());
@@ -519,6 +528,7 @@ impl View {
             self.start.set_sensitive(true);
             self.wifi.set_sensitive(true);
             self.setup.set_sensitive(true);
+            self.refresh_repair_button();
             self.stop.set_sensitive(false);
             self.camera.set_sensitive(!self.synthetic);
             self.controls.set_sensitive(false);

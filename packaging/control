@@ -1,0 +1,26 @@
+Source: mintcam
+Section: video
+Priority: optional
+Maintainer: MintCam Local Build <root@localhost>
+
+Package: mintcam
+Architecture: amd64
+Depends: ${shlibs:Depends},
+ libgtk-4-1 (>= 4.10),
+ libgstreamer1.0-0 (>= 1.24),
+ gstreamer1.0-plugins-base (>= 1.24),
+ gstreamer1.0-plugins-good (>= 1.24),
+ gstreamer1.0-plugins-bad (>= 1.24),
+ gstreamer1.0-libav (>= 1.24),
+ adb (>= 1:34.0.4),
+ android-sdk-platform-tools-common,
+ v4l-utils,
+ v4l2loopback-modules | v4l2loopback-dkms,
+ kmod,
+ udev,
+ pkexec,
+ init-system-helpers,
+ systemd
+Recommends: avahi-utils, v4l2loopback-utils
+Description: Android phone webcam for Linux
+ Use an Android camera over USB or Wi-Fi and publish a configurable webcam.

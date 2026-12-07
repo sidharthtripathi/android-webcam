@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+unit=mintcam-webcam.service
+if command -v deb-systemd-helper >/dev/null; then
+    if [ "$1" = remove ]; then
+        deb-systemd-helper mask "$unit" >/dev/null || true
+    elif [ "$1" = purge ]; then
+        deb-systemd-helper purge "$unit" >/dev/null || true
+        deb-systemd-helper unmask "$unit" >/dev/null || true
+    fi
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi

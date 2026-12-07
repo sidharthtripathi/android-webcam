@@ -7,6 +7,10 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     printf '%s\n' 'This package targets 64-bit Intel and AMD Linux.' >&2
     exit 1
 fi
+if ! command -v dpkg-shlibdeps >/dev/null || ! command -v dpkg-gencontrol >/dev/null; then
+    printf '%s\n' 'Install dpkg-dev to build the MintCam package.' >&2
+    exit 1
+fi
 
 version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
 server=${MINTCAM_SERVER_DIR:-$root/.local/scrcpy-linux-x86_64-v5.0.1}
@@ -17,8 +21,9 @@ if ! printf '%s  %s\n' "$digest" "$server/scrcpy-server" | sha256sum --status --
 fi
 cargo build --release --locked
 
-stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+stage="$work/debian/mintcam"
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/mintcam" "$stage/usr/bin/mintcam"
 install -Dm755 scripts/setup-webcam "$stage/usr/lib/mintcam/setup-webcam"
 install -Dm644 packaging/local.mintcam.Studio.desktop "$stage/usr/share/applications/local.mintcam.Studio.desktop"
@@ -27,29 +32,25 @@ install -Dm644 "$server/scrcpy-server" "$stage/usr/share/mintcam/scrcpy-server"
 install -Dm644 "$server/LICENSE" "$stage/usr/share/doc/mintcam/scrcpy-LICENSE"
 
 mkdir -- "$stage/DEBIAN"
-cat > "$stage/DEBIAN/control" <<CONTROL
-Package: mintcam
-Version: $version
-Architecture: amd64
-Maintainer: MintCam Local Build <root@localhost>
-Section: video
-Priority: optional
-Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libgstreamer1.0-0 (>= 1.24), gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, adb, android-sdk-platform-tools-common, v4l-utils, v4l2loopback-dkms, kmod, udev, pkexec, systemd
-Recommends: avahi-utils, v4l2loopback-utils
-Description: Android phone webcam for Linux
- Use an Android camera over USB or Wi-Fi and publish a configurable webcam.
-CONTROL
-cat > "$stage/DEBIAN/prerm" <<'PRERM'
-#!/bin/sh
-set -e
-if [ "$1" = remove ]; then
-    systemctl disable mintcam-webcam.service >/dev/null 2>&1 || true
-fi
-PRERM
-chmod 755 "$stage/DEBIAN/prerm"
+cp -- packaging/control "$work/debian/control"
+build_date=$(date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")
+cat > "$work/debian/changelog" <<CHANGELOG
+mintcam ($version) unstable; urgency=medium
+
+  * Build MintCam for Linux.
+
+ -- MintCam Local Build <root@localhost>  $build_date
+CHANGELOG
+(
+    cd -- "$work"
+    dpkg-shlibdeps -Sdebian/mintcam -e debian/mintcam/usr/bin/mintcam
+    dpkg-gencontrol -pmintcam -Pdebian/mintcam -O > "$stage/DEBIAN/control"
+)
+install -m755 packaging/postinst packaging/prerm packaging/postrm "$stage/DEBIAN/"
 
 output_dir=${MINTCAM_PACKAGE_DIR:-$root/dist}
 mkdir -p -- "$output_dir"
 output="$output_dir/mintcam_${version}_amd64.deb"
 dpkg-deb --root-owner-group --build "$stage" "$output"
+(cd -- "$output_dir" && sha256sum -- "${output##*/}" > "${output##*/}.sha256")
 printf 'Built %s\n' "$output"

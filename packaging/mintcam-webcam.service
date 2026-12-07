@@ -6,6 +6,7 @@ Before=display-manager.service
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/mintcam/setup-webcam --ensure
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
