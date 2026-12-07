@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+test_dir=$(mktemp -d)
+trap 'rm -rf -- "$test_dir"' EXIT
+export GST_REGISTRY_1_0="$test_dir/registry.bin"
+
+timeout --kill-after=3s 30s gst-launch-1.0 -q -e \
+    videotestsrc pattern=ball num-buffers=30 ! \
+    'video/x-raw,format=I420,width=320,height=240,framerate=30/1' ! \
+    x264enc speed-preset=ultrafast tune=zerolatency ! h264parse ! matroskamux ! \
+    filesink "location=$test_dir/synthetic.mkv"
+test -s "$test_dir/synthetic.mkv"
+timeout --kill-after=3s 30s gst-launch-1.0 -q \
+    filesrc "location=$test_dir/synthetic.mkv" ! \
+    matroskademux ! h264parse ! avdec_h264 ! \
+    'video/x-raw,width=320,height=240,framerate=30/1' ! fakesink
+printf 'Synthetic H.264 MKV was written and decoded at 320x240, 30 fps.\n'

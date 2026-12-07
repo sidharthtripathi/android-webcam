@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+fail() {
+    printf 'mintcam: %s\n' "$1" >&2
+    exit 1
+}
+
+verify_framing() {
+    local log=evidence/t07-rust-usb-framing.txt
+    local reader_log=evidence/t07-rust-usb-reader.txt
+    local framing_pid control_fd reader_pid expected=YUYV:1920x1080@30
+    local command attempt applied=0 control_dir
+    local frames=180
+    local record=false
+    local controller_args=(webcam)
+    if [[ $1 != --verify-usb ]]; then
+        record=true
+        controller_args+=(--recording-test)
+        log=evidence/t08-rust-usb-recording.txt
+        reader_log=evidence/t08-rust-usb-reader.txt
+        frames=240
+    fi
+    if [[ $1 == --verify-recording-monitor ]]; then
+        controller_args=(webcam --mic-source "$2")
+        log=evidence/t08-rust-usb-av-recording.txt
+        reader_log=evidence/t08-rust-usb-av-reader.txt
+    fi
+
+    control_dir=$(mktemp -d)
+    mkfifo -m 600 "$control_dir/commands"
+    timeout --kill-after=2s 23s "$controller" "${controller_args[@]}" \
+        < "$control_dir/commands" > "$log" 2>&1 &
+    framing_pid=$!
+    exec {control_fd}>"$control_dir/commands"
+    rm -- "$control_dir/commands"
+    rmdir -- "$control_dir"
+
+    for ((attempt = 0; attempt < 40; attempt++)); do
+        grep -q '^Webcam output streaming' "$log" 2>/dev/null && break
+        kill -0 "$framing_pid" 2>/dev/null || fail "Webcam failed to start. See $log."
+        sleep 0.2
+    done
+    [[ $(cat /sys/class/video4linux/video21/format) == "$expected" ]] ||
+        fail "Webcam did not negotiate $expected. See $log."
+
+    timeout --kill-after=2s 15s v4l2-ctl -d /dev/video21 --stream-mmap \
+        --stream-count="$frames" > "$reader_log" 2>&1 &
+    reader_pid=$!
+    sleep 0.5
+    if $record; then
+        printf 'Recording test started. Speak or clap once now if the microphone is enabled.\n'
+        printf 'record evidence\n' >&"$control_fd"
+        sleep 1
+    fi
+    for command in 'crop 480 270 960 540' 'rotate 90' 'flip horizontal' fill fit reset; do
+        kill -0 "$reader_pid" 2>/dev/null || fail "The webcam reader stopped. See $reader_log."
+        printf '%s\n' "$command" >&"$control_fd"
+        ((applied += 1))
+        for ((attempt = 0; attempt < 20; attempt++)); do
+            [[ $(grep -c '^Applied framing\.$' "$log" || true) -ge $applied ]] && break
+            sleep 0.1
+        done
+        ((attempt < 20)) || fail "Framing update did not apply. See $log."
+        [[ $(cat /sys/class/video4linux/video21/format) == "$expected" ]] ||
+            fail "Webcam format changed during $command."
+        printf 'Verified %s with output %s\n' "$command" "$expected"
+    done
+    if $record; then
+        sleep 1
+        printf 'stop\n' >&"$control_fd"
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            grep -q '^Processed recording completed:' "$log" && break
+            sleep 0.1
+        done
+        ((attempt < 50)) || fail "Processed recording did not finalize. See $log."
+        kill -0 "$reader_pid" 2>/dev/null || fail "Reader stopped before recording finalized. See $reader_log."
+    fi
+    wait "$reader_pid" || fail "The webcam reader failed. See $reader_log."
+    [[ $(tr -cd '<' < "$reader_log" | wc -c) -eq $frames ]] ||
+        fail "The reader did not report all $frames frames. See $reader_log."
+    printf 'quit\n' >&"$control_fd"
+    exec {control_fd}>&-
+    if $record; then
+        grep '^Processed recording completed:' "$log"
+    fi
+    wait "$framing_pid" || fail "The webcam controller exited with status $?. See $log."
+    printf 'PASS: One webcam reader received %s frames during six framing updates.\n' "$frames"
+}
+
+if [[ $# == 2 && $1 == --verify-recording-monitor ]]; then
+    root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+    cd -- "$root"
+    umask 077
+    controller=$root/target/debug/mintcam
+    verify_framing "$@"
+    exit 0
+fi
+
+if [[ $# == 1 && ( $1 == --diagnose-usb || $1 == --usb || $1 == --verify-usb || $1 == --verify-recording-usb ) ]]; then
+    root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+    cd -- "$root"
+    umask 077
+    mkdir -p evidence
+    serial=$(timeout 8s /usr/bin/adb -d get-serialno) || fail "Connect and authorize one USB phone."
+    seconds=25
+    if [[ $1 != --diagnose-usb ]]; then
+        controller=$root/target/debug/mintcam
+        [[ -x $controller ]] && "$controller" --help | grep -q 'mintcam webcam' ||
+            fail "Build the Rust controller with cargo build --locked."
+        if [[ $1 == --usb ]]; then seconds=110; else seconds=40; fi
+    fi
+    ./scripts/baseline "$serial" 0 --source /dev/video20 --seconds "$seconds" \
+        > evidence/t07-phone-local.txt 2>&1 &
+    producer=$!
+    trap 'kill -TERM "$producer" 2>/dev/null || true; wait "$producer" 2>/dev/null || true' EXIT
+    for ((attempt = 0; attempt < 15; attempt++)); do
+        [[ -n $(cat /sys/class/video4linux/video20/format 2>/dev/null) ]] && break
+        kill -0 "$producer" 2>/dev/null || break
+        sleep 1
+    done
+    if [[ $1 == --verify-usb || $1 == --verify-recording-usb ]]; then
+        verify_framing "$1"
+        exit 0
+    fi
+    status=0
+    if [[ $1 == --usb ]]; then
+        printf 'Starting MintCam Webcam for up to 90 seconds. Open your browser camera settings.\n'
+        timeout --foreground --preserve-status --signal=TERM --kill-after=3s 90s "$controller" webcam || status=$?
+        if kill -TERM "$producer" 2>/dev/null; then
+            wait "$producer" || true
+        else
+            wait "$producer" || fail "Phone capture failed. See evidence/t07-phone-local.txt."
+        fi
+        exit "$status"
+    fi
+    ./scripts/webcam-poc --diagnose > evidence/t07-loopback-diagnostics.txt 2>&1 || status=$?
+    wait "$producer" || fail "Phone capture failed. See evidence/t07-phone-local.txt."
+    printf 'Diagnostic finished (exit %s). Log saved to evidence/t07-loopback-diagnostics.txt.\n' "$status"
+    exit "$status"
+fi
+
+diagnose=false
+case "$*" in
+    --synthetic)
+        input=(videotestsrc pattern=smpte num-buffers=30 '!' 'video/x-raw,width=1280,height=720,framerate=25/1')
+        output=(fakesink sync=false)
+        ;;
+    ''|--diagnose)
+        if [[ $# == 1 ]]; then
+            diagnose=true
+        fi
+        source=/dev/video20
+        webcam=/dev/video21
+        for node in "$source" "$webcam"; do
+            [[ -c $node ]] || fail "Expected a video node at $node."
+        done
+        [[ $(cat /sys/class/video4linux/video20/name) == 'MintCam Source (internal)' ]] ||
+            fail "$source does not have the MintCam source label."
+        [[ $(cat /sys/class/video4linux/video21/name) == 'MintCam Webcam' ]] ||
+            fail "$webcam does not have the MintCam webcam label."
+        if fuser -s "$webcam"; then
+            fail "Close the current users of $webcam before starting the test."
+        fi
+        source_format=$(cat /sys/class/video4linux/video20/format)
+        [[ -n $source_format ]] || fail "No active video format on $source. Start the phone capture first."
+        input=(v4l2src "device=$source" io-mode=mmap)
+        output=(v4l2sink "device=$webcam" io-mode=mmap sync=false)
+        ;;
+    *)
+        printf 'Usage: scripts/webcam-poc [--synthetic|--diagnose|--diagnose-usb|--usb|--verify-usb|--verify-recording-usb]\n' >&2
+        exit 2
+        ;;
+esac
+
+# Crop a visible amount on the synthetic input so the same chain exercises negotiation.
+crop_left=0
+crop_right=0
+if [[ $* == --synthetic ]]; then
+    crop_left=80
+    crop_right=240
+fi
+
+launcher=(gst-launch-1.0 -v -e)
+if $diagnose; then
+    export GST_DEBUG_NO_COLOR=1 GST_DEBUG='2,v4l2*:5'
+    printf 'Source-only test — 30 buffers\n'
+    if timeout --kill-after=2s 8s gst-launch-1.0 -v "${input[@]}" num-buffers=30 '!' fakesink sync=false; then
+        printf 'Source-only test passed. Testing the full pipeline for eight seconds.\n'
+    else
+        fail "Source-only test failed; see the V4L2 diagnostics above."
+    fi
+    launcher=(timeout --preserve-status --signal=INT --kill-after=2s 8s "${launcher[@]}")
+fi
+
+exec "${launcher[@]}" "${input[@]}" '!' \
+    queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream '!' \
+    videocrop "left=$crop_left" "right=$crop_right" '!' videoflip video-direction=identity '!' \
+    videoscale add-borders=true '!' videoconvert '!' videorate '!' \
+    'video/x-raw,format=YUY2,width=1920,height=1080,framerate=30/1,pixel-aspect-ratio=1/1' '!' \
+    "${output[@]}"

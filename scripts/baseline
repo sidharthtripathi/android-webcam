@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+export ADB=/usr/bin/adb
+unset SCRCPY_SERVER_PATH
+
+usage() {
+    cat <<'HELP'
+Usage: scripts/baseline SERIAL CAMERA_ID [--source /dev/videoN] [--record DIRECTORY]
+                        [--mic] [--size WIDTHxHEIGHT] [--fps FPS]
+                        [--codec h264|h265] [--bitrate RATE] [--seconds SECONDS]
+Provide --source, --record, or both. --mic adds audio to a recording.
+Defaults: 1920x1080, 30 fps, h264, 16M, 20 seconds.
+Run scripts/setup-scrcpy first. Use Ctrl+C to stop early.
+HELP
+}
+
+fail() {
+    printf 'mintcam: %s\n' "$1" >&2
+    exit 1
+}
+
+if [[ $# == 1 && $1 == --help ]]; then
+    usage
+    exit 0
+fi
+if (( $# < 2 )); then
+    usage >&2
+    exit 2
+fi
+serial=$1
+camera=$2
+shift 2
+source=
+record_parent=
+mic=false
+size=1920x1080
+fps=30
+codec=h264
+bitrate=16M
+seconds=20
+while (( $# )); do
+    case $1 in
+        --source|--record|--size|--fps|--codec|--bitrate|--seconds)
+            (( $# >= 2 )) && [[ -n $2 ]] || fail "Missing value for $1."
+            case $1 in
+                --source) source=$2 ;;
+                --record) record_parent=$2 ;;
+                --size) size=$2 ;;
+                --fps) fps=$2 ;;
+                --codec) codec=$2 ;;
+                --bitrate) bitrate=$2 ;;
+                --seconds) seconds=$2 ;;
+            esac
+            shift 2
+            ;;
+        --mic) mic=true; shift ;;
+        *) fail "Unknown option. See scripts/baseline --help." ;;
+    esac
+done
+
+[[ -n $serial && $serial != -* && $serial != *[[:space:]]* ]] || fail "Select an exact ADB serial."
+[[ -n $camera && $camera != *[[:space:]]* ]] || fail "Select an advertised camera ID."
+[[ $size =~ ^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$ ]] || fail "Use a size such as 1920x1080."
+[[ $fps =~ ^[1-9][0-9]{0,3}$ ]] || fail "Use a positive FPS."
+[[ $codec == h264 || $codec == h265 ]] || fail "Choose h264 or h265."
+[[ $bitrate =~ ^[1-9][0-9]{0,8}[KM]?$ ]] || fail "Use a bitrate such as 16M."
+[[ $seconds =~ ^[1-9][0-9]{0,3}$ ]] || fail "Use a positive duration in seconds."
+[[ -n $source || -n $record_parent ]] || fail "Choose --source, --record, or both."
+[[ $mic == false || -n $record_parent ]] || fail "--mic requires --record."
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+scrcpy=$root/.local/scrcpy-linux-x86_64-v5.0.1/scrcpy
+[[ -x $scrcpy ]] || fail "Run scripts/setup-scrcpy first."
+version=$(timeout 5s "$scrcpy" --version) || fail "Could not check scrcpy version."
+[[ $version =~ ^scrcpy[[:space:]]+5\.0\.1[[:space:]] ]] || fail "Expected scrcpy 5.0.1."
+help=$(timeout 5s "$scrcpy" --help 2>&1) || fail "Could not check scrcpy options."
+
+args=("--serial=$serial" --video-source=camera "--camera-id=$camera"
+      "--camera-size=$size" "--camera-fps=$fps" "--video-codec=$codec"
+      "--video-bit-rate=$bitrate" "--time-limit=$seconds" --no-downsize-on-error
+      --no-video-playback --no-window --no-control)
+if [[ $mic == true ]]; then
+    args+=(--audio-source=mic --require-audio --no-audio-playback)
+else
+    args+=(--no-audio)
+fi
+if [[ -n $source ]]; then
+    [[ $source =~ ^/dev/video[0-9]+$ && -c $source && -w $source && ! -L $source ]] ||
+        fail "Use the writable MintCam Source device node."
+    node=$(basename -- "$source")
+    label=$(cat -- "/sys/class/video4linux/$node/name") || fail "Could not identify the V4L2 device."
+    [[ $label == 'MintCam Source (internal)' ]] || fail "The source node has a different label."
+    command -v fuser >/dev/null || fail "Install psmisc to check whether the source is in use."
+    exec {source_lock}>"$root/.local/baseline-$node.lock"
+    flock -n "$source_lock" || fail "Another baseline capture is starting or running on $source."
+    if fuser -s "$source"; then
+        fail "Close the producer or viewer that has $source open."
+    fi
+    caps=$(timeout 5s v4l2-ctl -d "$source" -D) || fail "Could not inspect the V4L2 source."
+    awk '/Driver name/ { driver = ($0 ~ /v4l2.?loopback/) }
+         /Device Caps/ { device_caps = 1 }
+         device_caps && /Video Output/ { output = 1 }
+         END { exit !(driver && output) }' <<< "$caps" ||
+        fail "The source is missing Video Output capability. Check the loopback setup in README.md."
+    args+=("--v4l2-sink=$source")
+fi
+if [[ -n $record_parent ]]; then
+    record_parent=$(cd -- "$record_parent" && pwd -P) || fail "Provide an existing recording directory."
+    args+=(--record=)
+fi
+for argument in "${args[@]}"; do
+    option=$(cut -d= -f1 <<< "$argument")
+    [[ $help == *"$option"* ]] || fail "Verified binary lacks $option."
+done
+
+devices=$(timeout --signal=INT --kill-after=3s 8s "$ADB" devices -l) ||
+    fail "Could not query ADB devices."
+MINTCAM_SERIAL=$serial awk '
+    $1 == ENVIRON["MINTCAM_SERIAL"] { matches++; authorized = ($2 == "device") }
+    END { exit !(matches == 1 && authorized) }
+' <<< "$devices" || fail "Selected device is absent, ambiguous, offline, or unauthorized."
+
+if [[ -n $record_parent ]]; then
+    session=$(mktemp -d -- "$record_parent/mintcam.XXXXXXXX")
+    args[-1]=--record=$session/original.mkv
+    printf 'Original recording: %s/original.mkv\n' "$session"
+fi
+printf 'Starting camera %s at %s %s fps, %s %s. Microphone: %s.\n' \
+    "$camera" "$size" "$fps" "$codec" "$bitrate" "$mic"
+printf 'Press Ctrl+C for graceful shutdown. Keep terminal output local because scrcpy can print device identifiers.\n'
+exec timeout --foreground --signal=INT --kill-after=10s "$((seconds + 30))s" "$scrcpy" "${args[@]}"

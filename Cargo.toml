@@ -1,0 +1,17 @@
+[package]
+name = "mintcam"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[features]
+studio = ["dep:gtk4"]
+recording-tests = []
+
+[dependencies]
+gstreamer = { version = "=0.22.8", features = ["v1_24"] }
+gtk4 = { version = "=0.8.2", features = ["v4_10"], optional = true }

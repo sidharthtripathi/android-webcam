@@ -1,0 +1,227 @@
+use crate::{device, process};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const ADB: &str = "/usr/bin/adb";
+const VERSION: &str = "5.0.1";
+const SERVER_DIGEST: &str = "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536";
+
+pub struct Capture {
+    serial: String,
+    remote: String,
+    reverse: String,
+    published: bool,
+    child: Option<Child>,
+    log: Vec<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Capture {
+    pub fn start(project: &Path, camera: &str) -> Result<(Self, TcpListener), String> {
+        if !matches!(camera, "0" | "1") {
+            return Err("Select a Redmi camera in MintCam.".into());
+        }
+        let server = project.join(".local/scrcpy-linux-x86_64-v5.0.1/scrcpy-server");
+        let server = server.to_str().ok_or("Invalid scrcpy server path.")?;
+        let verified = process::run("/usr/bin/sha256sum", &["--", server], 5).is_ok_and(|reply| {
+            reply.code == 0 && reply.stdout.split_whitespace().next() == Some(SERVER_DIGEST)
+        });
+        if !verified {
+            return Err("Run ./scripts/setup-scrcpy to install the verified scrcpy server.".into());
+        }
+        let serial = adb(
+            &["-d", "get-serialno"],
+            "Connect and authorize one USB Redmi",
+        )?;
+        let serial = serial.trim();
+        device::selected(serial)?;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("Cannot bind MintCam's local video socket: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let mut random = [0; 4];
+        File::open("/dev/urandom")
+            .and_then(|mut device| device.read_exact(&mut random))
+            .map_err(|error| format!("Cannot generate a scrcpy session ID: {error}"))?;
+        let id = format!("{:08x}", u32::from_be_bytes(random) & 0x7fff_ffff);
+        let mut capture = Self {
+            serial: serial.into(),
+            remote: format!("/data/local/tmp/mintcam-{id}.jar"),
+            reverse: format!("localabstract:scrcpy_{id}"),
+            published: false,
+            child: None,
+            log: Vec::new(),
+            error: Arc::default(),
+        };
+        adb(
+            &[
+                "-s",
+                serial,
+                "reverse",
+                "--no-rebind",
+                &capture.reverse,
+                &format!("tcp:{port}"),
+            ],
+            "Cannot create the USB video tunnel",
+        )?;
+        capture.published = true;
+        adb(
+            &["-s", serial, "push", server, &capture.remote],
+            "Cannot send the server to the phone",
+        )?;
+        // ADB shell combines its arguments on Android. Every remote argument below
+        // is fixed, generated as hex, or validated as one of the two camera IDs.
+        let mut child = Command::new(ADB)
+            .args([
+                "-s",
+                serial,
+                "shell",
+                "-T",
+                "-n",
+                &format!("CLASSPATH={}", capture.remote),
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                VERSION,
+                &format!("scid={id}"),
+                "log_level=info",
+                "video_source=camera",
+                &format!("camera_id={camera}"),
+                "camera_size=1920x1080",
+                "camera_fps=30",
+                "video_bit_rate=16000000",
+                "video_codec=h264",
+                "audio=false",
+                "control=false",
+                "raw_stream=true",
+                "cleanup=false",
+                "power_on=false",
+                "downsize_on_error=false",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("Cannot start phone capture: {error}"))?;
+        if let Some(stream) = child.stdout.take() {
+            capture.drain(stream);
+        }
+        if let Some(stream) = child.stderr.take() {
+            capture.drain(stream);
+        }
+        capture.child = Some(child);
+        Ok((capture, listener))
+    }
+
+    pub fn accept(
+        &mut self,
+        listener: &TcpListener,
+        requests: &mpsc::Receiver<String>,
+    ) -> Result<Option<TcpStream>, String> {
+        let deadline = Instant::now() + Duration::from_secs(9);
+        let child = self.child.as_mut().expect("running capture");
+        loop {
+            match requests.try_recv() {
+                Ok(command) if command == "quit" => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                _ => (),
+            }
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                return Err(format!("Phone capture stopped during startup ({status})."));
+            }
+            match listener.accept() {
+                Ok((stream, _)) => return Ok(Some(stream)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(format!("Cannot receive the phone stream: {error}")),
+            }
+            if Instant::now() >= deadline {
+                return Err("The phone did not connect to MintCam's USB video socket.".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
+        self.stop();
+        result.map_err(
+            |summary| match self.error.lock().expect("capture error").take() {
+                Some(detail) => format!("{summary}\n{detail}"),
+                None => summary,
+            },
+        )
+    }
+
+    fn drain(&mut self, input: impl Read + Send + 'static) {
+        let error = Arc::clone(&self.error);
+        let serial = self.serial.clone();
+        self.log.push(thread::spawn(move || {
+            for line in BufReader::new(input).lines().map_while(Result::ok) {
+                if ["[server] ERROR:", "ERROR:", "adb:", "Exception"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+                {
+                    let line = line
+                        .replace(&serial, "<redacted>")
+                        .chars()
+                        .take(300)
+                        .collect();
+                    error.lock().expect("capture error").get_or_insert(line);
+                }
+            }
+        }));
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(40));
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        for handle in self.log.drain(..) {
+            let _ = handle.join();
+        }
+        if self.published {
+            self.published = false;
+            let _ = adb(
+                &["-s", &self.serial, "reverse", "--remove", &self.reverse],
+                "Could not remove MintCam's tunnel",
+            );
+            let _ = adb(
+                &["-s", &self.serial, "shell", "rm", "-f", &self.remote],
+                "Could not remove MintCam's temporary phone server",
+            );
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn adb(args: &[&str], context: &str) -> Result<String, String> {
+    let output = process::run(ADB, args, 5).map_err(|error| format!("{context}: {error}"))?;
+    if output.code == 0 && !output.truncated {
+        Ok(output.stdout)
+    } else {
+        Err(format!("{context} (ADB exit {}).", output.code))
+    }
+}

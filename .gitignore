@@ -1,0 +1,7 @@
+/target/
+/.local/
+/evidence/
+/.agents/
+/.aws/
+/.codex/
+/Discord.deb

@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+fail() {
+    printf 'mintcam: %s\n' "$1" >&2
+    exit 1
+}
+
+record=false
+both=false
+browser=false
+browser_av=false
+case "$#:$*" in
+    '0:') ;;
+    '1:--record') record=true ;;
+    '1:--both') record=true; both=true ;;
+    '1:--browser') browser=true ;;
+    '1:--browser-av') browser=true; browser_av=true ;;
+    *) fail "Usage: scripts/verify-mic-usb [--record|--both|--browser|--browser-av]" ;;
+esac
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+cd -- "$root"
+mkdir -p evidence
+scrcpy=$root/.local/scrcpy-linux-x86_64-v5.0.1/scrcpy
+[[ -x $scrcpy ]] || fail "Run scripts/setup-scrcpy first."
+
+# All changes are scoped to this temporary sink and its monitor.
+pulse() { timeout 5s pactl "$@"; }
+default_sink=$(pulse get-default-sink) || fail "Run this in the Mint desktop audio session."
+default_source=$(pulse get-default-source) || fail "Could not query the desktop audio input."
+serial=$(timeout 8s /usr/bin/adb -d get-serialno) || fail "Connect and authorize one USB Redmi."
+sink=mintcam_mic_test_$$
+module=$(pulse load-module module-null-sink "sink_name=$sink" \
+    sink_properties=device.description=MintCam_Mic_Test channels=2 rate=48000) ||
+    fail "Could not create the temporary phone audio sink."
+pid=
+virtual_module=
+webcam_pid=
+cleanup() {
+    if [[ -n $webcam_pid ]]; then
+        if kill -0 "$webcam_pid" 2>/dev/null; then
+            printf 'quit\n' >&"$webcam_fd" || true
+        fi
+        exec {webcam_fd}>&-
+        wait "$webcam_pid" 2>/dev/null || printf 'Webcam controller did not exit cleanly.\n' >&2
+    fi
+    if [[ -n $pid ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    if [[ -n $virtual_module ]]; then
+        pulse unload-module "$virtual_module" >/dev/null || printf 'Could not unload module %s.\n' "$virtual_module" >&2
+    fi
+    pulse unload-module "$module" >/dev/null || printf 'Could not unload module %s.\n' "$module" >&2
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+sink_index=$(pulse list short sinks | awk -v name="$sink" '$2 == name {print $1}')
+[[ -n $sink_index ]] || fail "The temporary sink was not found."
+[[ $(pulse get-default-sink) == "$default_sink" && $(pulse get-default-source) == "$default_source" ]] ||
+    fail "Desktop defaults changed during setup. The temporary sink will be removed."
+
+capture=(--no-video)
+seconds=16
+if $browser; then
+    mic_source=mintcam_browser_mic_$$
+    virtual_module=$(pulse load-module module-remap-source "master=$sink.monitor" \
+        "source_name=$mic_source" 'source_properties=device.description="MintCam Phone Mic"') ||
+        fail "Could not create the named phone microphone."
+    [[ $(pulse get-default-sink) == "$default_sink" && $(pulse get-default-source) == "$default_source" ]] ||
+        fail "Desktop defaults changed during setup. The temporary sources will be removed."
+    seconds=100
+fi
+if $record || $browser_av; then
+    source=/dev/video20
+    [[ -c $source && $(cat /sys/class/video4linux/video20/name) == 'MintCam Source (internal)' ]] ||
+        fail "Expected MintCam Source at /dev/video20."
+    if fuser -s "$source"; then
+        fail "Close the current webcam capture before the test."
+    fi
+    capture=(--video-source=camera --camera-id=0 --camera-size=1920x1080
+             --camera-fps=30 --video-codec=h264 --video-bit-rate=16M
+             --no-downsize-on-error "--v4l2-sink=$source" --no-video-playback)
+    if $browser_av; then
+        seconds=100
+    else
+        seconds=32
+    fi
+fi
+original=
+if $both; then
+    original_dir=$(mktemp -d -- "$root/evidence/mintcam-dual.XXXXXXXX")
+    original=$original_dir/original.mkv
+    capture+=("--record=$original")
+    seconds=20
+    printf 'Original test recording: %s\n' "$original"
+fi
+printf 'Starting a short phone microphone test. Please speak or clap when prompted.\n'
+export ADB=/usr/bin/adb
+unset SCRCPY_SERVER_PATH
+PULSE_SINK=$sink SDL_AUDIO_DRIVER=pulseaudio SDL_AUDIO_DEVICE_STREAM_NAME=$sink \
+    timeout --signal=INT --kill-after=3s "$((seconds + 6))s" \
+    "$scrcpy" "--serial=$serial" "${capture[@]}" --audio-source=mic --require-audio \
+    --no-control --no-window --verbosity=debug "--time-limit=$seconds" > evidence/t06-mic-scrcpy-local.txt 2>&1 &
+pid=$!
+for ((attempt = 0; attempt < 40; attempt++)); do
+    child=$(pgrep -P "$pid" -x scrcpy || true)
+    stream=
+    if [[ $child =~ ^[0-9]+$ ]]; then
+        stream=$(pulse -f json list sink-inputs | /usr/bin/python3 -c '
+import json, sys
+streams = [
+    item for item in json.load(sys.stdin)
+    if str(item.get("properties", {}).get("application.process.id")) == sys.argv[1]
+    and item.get("properties", {}).get("media.name") == sys.argv[2]
+]
+if len(streams) == 1:
+    print(streams[0]["index"], streams[0]["sink"])
+' "$child" "$sink")
+    fi
+    if [[ -n $stream ]]; then
+        read -r input_index actual_sink <<< "$stream"
+        if [[ $actual_sink != "$sink_index" ]]; then
+            pulse move-sink-input "$input_index" "$sink" || fail "Could not move the MintCam playback stream."
+        fi
+        if pulse list short sink-inputs | awk -v input="$input_index" -v target="$sink_index" '
+            $1 == input && $2 == target {assigned=1} END {exit !assigned}
+        '; then
+            printf 'Verified the phone audio stream is on the dedicated sink.\n'
+            break
+        fi
+    fi
+    kill -0 "$pid" 2>/dev/null || fail "scrcpy did not start phone audio. See evidence/t06-mic-scrcpy-local.txt."
+    sleep 0.15
+done
+((attempt < 40)) || fail "No matching phone audio stream reached the dedicated sink. See evidence/t06-mic-scrcpy-local.txt."
+
+wait_for_video() {
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        [[ -n $(cat /sys/class/video4linux/video20/format) ]] && return 0
+        kill -0 "$pid" 2>/dev/null || fail "The phone video source stopped."
+        sleep 0.2
+    done
+    fail "The phone video format did not appear."
+}
+
+if $browser; then
+    if $browser_av; then
+        controller=$root/target/debug/mintcam
+        [[ -x $controller ]] || fail "Build MintCam with cargo build --locked first."
+        wait_for_video
+        fifo_dir=$(mktemp -d)
+        mkfifo -m 600 "$fifo_dir/commands"
+        timeout --signal=TERM --kill-after=3s 105s "$controller" webcam < "$fifo_dir/commands" &
+        webcam_pid=$!
+        exec {webcam_fd}>"$fifo_dir/commands"
+        rm -- "$fifo_dir/commands"
+        rmdir -- "$fifo_dir"
+        printf 'Select MintCam Webcam in the browser camera settings.\n'
+    fi
+    printf 'Select MintCam Phone Mic in your browser and speak.\n'
+    printf 'In this terminal, type mute, unmute, or quit and press Enter.\n'
+    while kill -0 "$pid" 2>/dev/null; do
+        if $browser_av && ! kill -0 "$webcam_pid" 2>/dev/null; then
+            fail "The webcam controller stopped before the phone audio session."
+        fi
+        read_status=0
+        IFS= read -r -t 1 command || read_status=$?
+        if ((read_status > 128)); then
+            continue
+        elif ((read_status != 0)); then
+            break
+        fi
+        case "$command" in
+            mute)
+                pulse set-source-mute "$mic_source" 1
+                printf 'MintCam Phone Mic muted.\n'
+                ;;
+            unmute)
+                pulse set-source-mute "$mic_source" 0
+                printf 'MintCam Phone Mic unmuted.\n'
+                ;;
+            quit) break ;;
+            crop\ *|rotate\ *|flip\ *|fit|fill|reset)
+                if $browser_av; then
+                    printf '%s\n' "$command" >&"$webcam_fd"
+                fi
+                ;;
+        esac
+    done
+    [[ $(pulse get-default-sink) == "$default_sink" && $(pulse get-default-source) == "$default_source" ]] ||
+        fail "Desktop defaults changed during the test."
+    exit 0
+fi
+
+if $record; then
+    wait_for_video
+    controller_status=0
+    ./scripts/webcam-poc --verify-recording-monitor "$sink.monitor" || controller_status=$?
+    if $both; then
+        printf 'Waiting for scrcpy to finalize the original recording.\n'
+        capture_status=0
+        wait "$pid" || capture_status=$?
+        pid=
+        [[ -s $original ]] || fail "The original recording is empty. See evidence/t06-mic-scrcpy-local.txt."
+        printf 'Original recording saved: %s\n' "$original"
+        ((capture_status == 0)) || fail "scrcpy exited with status $capture_status. See evidence/t06-mic-scrcpy-local.txt."
+    fi
+    [[ $(pulse get-default-sink) == "$default_sink" && $(pulse get-default-source) == "$default_source" ]] ||
+        fail "Desktop defaults changed during the test."
+    exit "$controller_status"
+fi
+
+sample_monitor() {
+    /usr/bin/python3 - "$sink.monitor" "$1" <<'PY'
+import array
+import subprocess
+import sys
+
+command = ["timeout", "3s", "parecord", "--raw", "--format=s16le", "--rate=48000",
+           "--channels=1", "--device=" + sys.argv[1]]
+probe = subprocess.run(command, stdout=subprocess.PIPE, timeout=5)
+if probe.returncode not in (0, 124) or len(probe.stdout) < 48000:
+    raise SystemExit("The temporary monitor did not deliver enough samples.")
+samples = array.array("h", probe.stdout[:len(probe.stdout) // 2 * 2])
+peak = max(map(abs, samples))
+print(f"{sys.argv[2]} monitor: {len(samples)} samples; peak {peak}/32768.")
+if sys.argv[2] == "Unmuted" and peak < 32:
+    raise SystemExit("No usable microphone signal was detected.")
+if sys.argv[2] == "Muted" and peak != 0:
+    raise SystemExit("The muted monitor still contained a signal.")
+PY
+}
+
+printf 'Speak or clap now for three seconds.\n'
+sample_monitor Unmuted | tee evidence/t06-mic-monitor-levels.txt
+pulse set-source-mute "$sink.monitor" 1
+printf 'Speak or clap again for the mute check.\n'
+sample_monitor Muted | tee -a evidence/t06-mic-monitor-levels.txt
+[[ $(pulse get-default-sink) == "$default_sink" && $(pulse get-default-source) == "$default_source" ]] ||
+    fail "Desktop defaults changed during the test."
+printf 'PASS: phone audio reached the dedicated monitor, and the muted monitor was silent.\n'
