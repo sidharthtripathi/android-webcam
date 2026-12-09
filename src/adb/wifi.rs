@@ -137,15 +137,14 @@ fn summarize(services: &[Service], mut connected: Vec<(String, Option<String>)>)
             continue;
         }
         let serial = service.serial();
-        let endpoint = service.address.to_string();
-        if let Some(pos) = connected
-            .iter()
-            .position(|(id, _)| id == &serial || id == &endpoint)
-        {
+        let matches_service = |(id, _): &(String, Option<String>)| {
+            id == &serial || id.parse::<SocketAddr>().ok() == Some(service.address)
+        };
+        if let Some(pos) = connected.iter().position(matches_service) {
             let (id, model) = connected.remove(pos);
             // ADB can report this phone twice, once under the advertised
             // service name and once under the address used for a manual connect.
-            connected.retain(|(id, _)| id != &serial && id != &endpoint);
+            connected.retain(|entry| !matches_service(entry));
             result.phones.push(Phone {
                 label: format!(
                     "{} · {} · connected",
@@ -164,16 +163,20 @@ fn summarize(services: &[Service], mut connected: Vec<(String, Option<String>)>)
         }
     }
     for (serial, model) in connected {
-        if serial.ends_with(&format!(".{CONNECT}")) {
-            result.phones.push(Phone {
-                label: format!(
-                    "{} · connected",
-                    model.as_deref().unwrap_or("Android phone")
-                ),
-                target: Target::Connected(serial),
-                address: None,
-            });
+        let address = serial.parse::<SocketAddr>().ok();
+        if address.is_none() && !serial.ends_with(&format!(".{CONNECT}")) {
+            continue;
         }
+        let model = model.as_deref().unwrap_or("Android phone");
+        let label = match address {
+            Some(endpoint) => format!("{model} · {endpoint} · connected"),
+            None => format!("{model} · connected"),
+        };
+        result.phones.push(Phone {
+            label,
+            target: Target::Connected(serial),
+            address,
+        });
     }
     result
         .phones
@@ -266,6 +269,72 @@ mod tests {
         assert_eq!(
             view.phones[0].target,
             Target::Connected("phone._adb-tls-connect._tcp".into())
+        );
+    }
+
+    #[test]
+    fn keeps_authorized_manual_transports_without_mdns() {
+        let view = summarize(
+            &[],
+            vec![
+                ("192.168.1.20:37123".into(), Some("Pixel 8".into())),
+                ("[fd00::22]:39123".into(), None),
+            ],
+        );
+        assert_eq!(view.phones.len(), 2);
+        assert_eq!(
+            view.phones[0].target,
+            Target::Connected("192.168.1.20:37123".into())
+        );
+        assert_eq!(
+            view.phones[0].address,
+            Some("192.168.1.20:37123".parse().unwrap())
+        );
+        assert!(view.phones[0].label.contains("Pixel 8"));
+        assert_eq!(
+            view.phones[1].target,
+            Target::Connected("[fd00::22]:39123".into())
+        );
+        assert_eq!(
+            view.phones[1].address,
+            Some("[fd00::22]:39123".parse().unwrap())
+        );
+        assert!(view.phones[1].label.contains("Android phone"));
+    }
+
+    #[test]
+    fn pairing_advertisement_keeps_manual_connection_separate() {
+        let services = adb_services("phone _adb-tls-pairing._tcp 192.168.1.20:38124")
+            .collect::<Vec<_>>();
+        let view = summarize(&services, vec![("192.168.1.20:37123".into(), None)]);
+        assert_eq!(view.pairing, vec!["192.168.1.20:38124".parse().unwrap()]);
+        assert_eq!(view.phones.len(), 1);
+        assert_eq!(
+            view.phones[0].target,
+            Target::Connected("192.168.1.20:37123".into())
+        );
+    }
+
+    #[test]
+    fn keeps_authorized_service_name_without_mdns() {
+        let serial = "phone._adb-tls-connect._tcp";
+        let view = summarize(&[], vec![(serial.into(), Some("Pixel 8".into()))]);
+        assert_eq!(view.phones.len(), 1);
+        assert_eq!(view.phones[0].target, Target::Connected(serial.into()));
+        assert_eq!(view.phones[0].address, None);
+    }
+
+    #[test]
+    fn deduplicates_an_authorized_ipv6_endpoint_with_a_different_spelling() {
+        let services = adb_services("desk _adb-tls-connect._tcp [fd00::22]:39123")
+            .collect::<Vec<_>>();
+        let serial = "[fd00:0:0:0:0:0:0:22]:39123";
+        let view = summarize(&services, vec![(serial.into(), Some("Pixel 8".into()))]);
+        assert_eq!(view.phones.len(), 1);
+        assert_eq!(view.phones[0].target, Target::Connected(serial.into()));
+        assert_eq!(
+            view.phones[0].address,
+            Some("[fd00::22]:39123".parse().unwrap())
         );
     }
 
