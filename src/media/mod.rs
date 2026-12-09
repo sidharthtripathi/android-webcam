@@ -19,6 +19,21 @@ const OUTPUT_CAPS: &str =
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunError {
+    PhoneStartup(String),
+    Device(String),
+    Other(String),
+}
+
+impl RunError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::PhoneStartup(message) | Self::Device(message) | Self::Other(message) => message,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     Pattern,
@@ -48,7 +63,7 @@ struct Preview {
 }
 
 impl Preview {
-    fn update(&mut self, session: &Pipeline<'_>) -> Result<(), String> {
+    fn update(&mut self, session: &Pipeline<'_>) -> Result<(), RunError> {
         let wanted = session.preview_enabled.load(Ordering::Relaxed);
         if self.ready && wanted != self.enabled {
             self.gate.set_property("drop", !wanted);
@@ -76,9 +91,13 @@ impl Preview {
                 self.ready = true;
                 let _ = session.events.try_send(Event::Ready(session.size));
             } else if self.started.elapsed() > START_TIMEOUT + Duration::from_secs(1) {
-                return Err(
-                    "The webcam did not become active. Check the MintCam Webcam device.".into(),
-                );
+                let message =
+                    "The webcam did not become active. Check the MintCam Webcam device.".into();
+                return Err(if session.output.is_some() {
+                    RunError::Device(message)
+                } else {
+                    RunError::Other(message)
+                });
             }
         }
         Ok(())
@@ -91,18 +110,41 @@ fn set_margins(element: &gst::Element, margins: [i32; 4]) {
     }
 }
 
-pub fn run(session: Pipeline<'_>) -> Result<(), String> {
-    gst::init().map_err(|error| error.to_string())?;
+fn classify_bus_error(
+    src_name: Option<&str>,
+    message: &str,
+    detail: &str,
+    from_phone: bool,
+    received_video: bool,
+) -> RunError {
+    let text = if detail.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message} {detail}")
+    };
+    match src_name {
+        Some("output") => RunError::Device(text),
+        Some("phone_source" | "phone_parser" | "phone_decoder")
+            if from_phone && !received_video =>
+        {
+            RunError::PhoneStartup(text)
+        }
+        _ => RunError::Other(text),
+    }
+}
+
+pub fn run(session: Pipeline<'_>) -> Result<(), RunError> {
+    gst::init().map_err(|error| RunError::Other(error.to_string()))?;
     let [width, height] = session.size;
     let source = match session.source {
         Source::Pattern => "videotestsrc pattern=smpte100 is-live=true".to_owned(),
         Source::Phone(fd) => format!(
-            "fdsrc fd={} ! h264parse ! avdec_h264 max-threads=1 ! videoconvert",
+            "fdsrc name=phone_source fd={} ! h264parse name=phone_parser ! avdec_h264 name=phone_decoder max-threads=1 ! videoconvert",
             fd.as_raw_fd()
         ),
     };
     let (sink, mut writer) = match session.output {
-        Some(device) => device.sink()?,
+        Some(device) => device.sink().map_err(RunError::Device)?,
         None => ("fakesink name=output sync=false".into(), None),
     };
     let pipeline = gst::parse::launch(&format!(
@@ -117,21 +159,23 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
          ! videoscale ! videoconvert ! video/x-raw,format=RGBA,width={PREVIEW_WIDTH},height={PREVIEW_HEIGHT} \
          ! appsink name=preview drop=true max-buffers=1 wait-on-eos=false sync=false async=false"
     ))
-    .map_err(|error| error.to_string())?
+    .map_err(|error| RunError::Other(error.to_string()))?
     .downcast::<gst::Pipeline>()
-    .map_err(|_| "Expected a GStreamer pipeline.")?;
+    .map_err(|_| RunError::Other("Expected a GStreamer pipeline.".into()))?;
     let element = |name| {
         pipeline
             .by_name(name)
-            .ok_or("Missing webcam pipeline element.")
+            .ok_or_else(|| RunError::Other("Missing webcam pipeline element.".into()))
     };
     let crop = element("crop")?;
     let rotation = element("rotation")?;
     let flip = element("flip")?;
     let fill = element("fill")?;
-    let input = crop.static_pad("sink").ok_or("Missing crop sink pad.")?;
+    let input = crop
+        .static_pad("sink")
+        .ok_or_else(|| RunError::Other("Missing crop sink pad.".into()))?;
     if writer.is_some() {
-        v4l2::Writer::pad_frames(&element("output")?)?;
+        v4l2::Writer::pad_frames(&element("output")?).map_err(RunError::Device)?;
     }
     let mut preview = Preview {
         gate: element("preview_gate")?,
@@ -141,7 +185,9 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
         ready: false,
         enabled: true,
     };
-    let bus = pipeline.bus().ok_or("Missing GStreamer message bus.")?;
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| RunError::Other("Missing GStreamer message bus.".into()))?;
     let mut profile = Profile::new(session.size);
     let pending = Arc::new(Mutex::new(None::<Framing>));
     let frame_update = Arc::clone(&pending);
@@ -169,12 +215,25 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
             }
             gst::PadProbeReturn::Ok
         })
-        .ok_or("Failed to install the framing update probe.")?;
+        .ok_or_else(|| RunError::Other("Failed to install the framing update probe.".into()))?;
 
     let result = (|| {
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| "Failed to start the webcam pipeline.")?;
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(error) = message.view() {
+                    return Err(classify_bus_error(
+                        error.src().map(|src| src.name().to_string()).as_deref(),
+                        &error.error().to_string(),
+                        &error.debug().unwrap_or_default(),
+                        from_phone,
+                        session.received_video.load(Ordering::Relaxed),
+                    ));
+                }
+            }
+            return Err(RunError::Other(
+                "Failed to start the webcam pipeline.".into(),
+            ));
+        }
         loop {
             if session.stop_requested.load(Ordering::Relaxed) {
                 break Ok(());
@@ -196,16 +255,23 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
 
             preview.update(&session)?;
             if let Some(writer) = &mut writer {
-                writer.check()?;
+                writer.check().map_err(RunError::Device)?;
             }
             let elapsed = started.elapsed();
             if last_frame == 0 && elapsed > START_TIMEOUT {
-                break Err("No frames arrived from the source in eight seconds.".into());
+                let message = "No frames arrived from the source in eight seconds.".to_owned();
+                break Err(if from_phone {
+                    RunError::PhoneStartup(message)
+                } else {
+                    RunError::Other(message)
+                });
             }
             if last_frame != 0
                 && elapsed.saturating_sub(Duration::from_millis(last_frame)) > FRAME_TIMEOUT
             {
-                break Err("The source stopped delivering video.".into());
+                break Err(RunError::Other(
+                    "The source stopped delivering video.".into(),
+                ));
             }
             if let Some(message) = bus.timed_pop_filtered(
                 gst::ClockTime::from_mseconds(16),
@@ -213,11 +279,21 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
             ) {
                 match message.view() {
                     gst::MessageView::Error(error) => {
-                        let detail = error.debug().unwrap_or_default();
-                        break Err(format!("{} {detail}", error.error()));
+                        break Err(classify_bus_error(
+                            error.src().map(|src| src.name().to_string()).as_deref(),
+                            &error.error().to_string(),
+                            &error.debug().unwrap_or_default(),
+                            from_phone,
+                            session.received_video.load(Ordering::Relaxed),
+                        ));
                     }
                     gst::MessageView::Eos(_) if from_phone => {
-                        break Err("The phone video stream ended.".into())
+                        let message = "The phone video stream ended.".to_owned();
+                        break Err(if !session.received_video.load(Ordering::Relaxed) {
+                            RunError::PhoneStartup(message)
+                        } else {
+                            RunError::Other(message)
+                        });
                     }
                     gst::MessageView::Eos(_) => break Ok(()),
                     _ => (),
@@ -229,7 +305,7 @@ pub fn run(session: Pipeline<'_>) -> Result<(), String> {
     result.and_then(|()| {
         stopped
             .map(|_| ())
-            .map_err(|_| "Failed to stop the webcam.".into())
+            .map_err(|_| RunError::Other("Failed to stop the webcam.".into()))
     })
 }
 
@@ -288,5 +364,25 @@ mod tests {
                 Some((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize)
             );
         });
+    }
+
+    #[test]
+    fn classifies_output_and_phone_startup_bus_errors() {
+        assert_eq!(
+            classify_bus_error(Some("output"), "Device busy", "", true, false),
+            RunError::Device("Device busy".into())
+        );
+        assert_eq!(
+            classify_bus_error(Some("phone_decoder"), "Invalid stream", "", true, false),
+            RunError::PhoneStartup("Invalid stream".into())
+        );
+        assert_eq!(
+            classify_bus_error(Some("phone_decoder"), "Invalid stream", "", true, true),
+            RunError::Other("Invalid stream".into())
+        );
+        assert_eq!(
+            classify_bus_error(Some("videoconvert0"), "Caps error", "", true, false),
+            RunError::Other("Caps error".into())
+        );
     }
 }

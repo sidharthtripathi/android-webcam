@@ -164,14 +164,17 @@ fn summarize(services: &[Service], mut connected: Vec<(String, Option<String>)>)
         }
     }
     for (serial, model) in connected {
-        if serial.ends_with(&format!(".{CONNECT}")) {
+        let address = serial.parse::<SocketAddr>().ok();
+        if address.is_some() || serial.ends_with(&format!(".{CONNECT}")) {
+            let name = model.as_deref().unwrap_or("Android phone");
+            let label = match address {
+                Some(endpoint) => format!("{name} · {} · connected", endpoint.ip()),
+                None => format!("{name} · connected"),
+            };
             result.phones.push(Phone {
-                label: format!(
-                    "{} · connected",
-                    model.as_deref().unwrap_or("Android phone")
-                ),
+                label,
                 target: Target::Connected(serial),
-                address: None,
+                address,
             });
         }
     }
@@ -276,5 +279,22 @@ mod tests {
         for value in ["192.168.1.20", "127.0.0.1:5555", "192.168.1.20:0", "-s a"] {
             assert!(address(value).is_err());
         }
+    }
+
+    #[test]
+    fn retains_manually_connected_endpoint_when_mdns_misses_it() {
+        let endpoint = address("192.168.1.20:39123").unwrap();
+        let view = summarize(
+            &[],
+            vec![("192.168.1.20:39123".into(), Some("Pixel 8".into()))],
+        );
+        assert_eq!(view.phones.len(), 1);
+        assert_eq!(
+            view.phones[0].target,
+            Target::Connected("192.168.1.20:39123".into())
+        );
+        assert_eq!(view.phones[0].address, Some(endpoint));
+        assert!(view.phones[0].label.contains("Pixel 8"));
+        assert!(view.phones[0].label.contains("192.168.1.20"));
     }
 }

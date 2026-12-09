@@ -1,7 +1,7 @@
 use crate::adb::wifi;
 use crate::capture::{CameraFacing, Capture};
 use crate::media::framing::Update;
-use crate::media::{self, Device, Pipeline, Source};
+use crate::media::{self, Device, Pipeline, RunError, Source};
 use std::fs;
 use std::os::fd::AsFd;
 use std::sync::{
@@ -30,6 +30,7 @@ pub struct Session {
     pub events: mpsc::Receiver<Event>,
     pub frame: Arc<Mutex<Option<Vec<u8>>>>,
     pub preview: Arc<AtomicBool>,
+    pub device_failed: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
 }
 
@@ -54,6 +55,8 @@ pub fn start(options: Options) -> Session {
     let preview_worker = Arc::clone(&preview);
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&stop_requested);
+    let device_failed = Arc::new(AtomicBool::new(false));
+    let failed_device = Arc::clone(&device_failed);
     thread::spawn(move || {
         let received_video = AtomicBool::new(false);
         let desktop = Pipeline {
@@ -68,9 +71,9 @@ pub fn start(options: Options) -> Session {
             received_video: &received_video,
         };
         let result = if options.synthetic {
-            media::run(desktop)
+            media::run(desktop).map_err(RunError::into_message)
         } else {
-            let result = run_camera(&options, desktop);
+            let result = run_camera(&options, desktop, &failed_device);
             if let Err(error) = &result {
                 let directory = gtk4::glib::user_cache_dir().join("mintcam");
                 let _ = fs::create_dir_all(&directory)
@@ -85,57 +88,110 @@ pub fn start(options: Options) -> Session {
         events: messages,
         frame,
         preview,
+        device_failed,
         stop_requested,
     }
 }
 
-fn run_camera(options: &Options, desktop: Pipeline<'_>) -> Result<(), String> {
-    let output = Device::find()?;
-    let first = Pipeline {
-        size: [1920, 1080],
-        output: Some(output),
-        ..desktop
-    };
-    let (capture, listener) = Capture::start(options.camera, first.size, options.wifi.as_ref())?;
-    let first_error = match run_capture(capture, listener, first) {
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl AttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
+fn run_with_fallback<F>(
+    stop_requested: &AtomicBool,
+    on_retry: impl FnOnce(),
+    mut attempt: F,
+) -> Result<(), String>
+where
+    F: FnMut([i32; 2]) -> Result<(), AttemptError>,
+{
+    let first_error = match attempt([1920, 1080]) {
         Ok(()) => return Ok(()),
-        Err(error) if desktop.received_video.load(Ordering::Relaxed) => return Err(error),
-        Err(error) => error,
+        Err(AttemptError::Fatal(error)) => return Err(error),
+        Err(AttemptError::Retryable(error)) => error,
     };
-    if desktop.stop_requested.load(Ordering::Relaxed) {
+    if stop_requested.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let _ = desktop.events.try_send(Event::Status(
-        "The phone did not start at 1080p. Trying 720p…".into(),
-    ));
-    let fallback = Pipeline {
-        size: [1280, 720],
-        ..first
-    };
-    let result = Capture::start(options.camera, fallback.size, options.wifi.as_ref())
-        .and_then(|(capture, listener)| run_capture(capture, listener, fallback));
-    result.map_err(|error| {
-        format!("1080p startup failed: {first_error}\n720p startup failed: {error}")
+    on_retry();
+    attempt([1280, 720]).map_err(|error| {
+        format!(
+            "1080p startup failed: {first_error}\n720p startup failed: {}",
+            error.into_message()
+        )
     })
+}
+
+fn run_camera(
+    options: &Options,
+    desktop: Pipeline<'_>,
+    device_failed: &AtomicBool,
+) -> Result<(), String> {
+    let output = Device::find().map_err(|error| {
+        device_failed.store(true, Ordering::Relaxed);
+        error
+    })?;
+    run_with_fallback(
+        desktop.stop_requested,
+        || {
+            let _ = desktop.events.try_send(Event::Status(
+                "The phone did not start at 1080p. Trying 720p…".into(),
+            ));
+        },
+        |size| {
+            let attempt = Pipeline {
+                size,
+                output: Some(output),
+                ..desktop
+            };
+            let (capture, listener) = Capture::start(options.camera, size, options.wifi.as_ref())
+                .map_err(AttemptError::Fatal)?;
+            run_capture(capture, listener, attempt, device_failed)
+        },
+    )
 }
 
 fn run_capture(
     mut capture: Capture,
     listener: std::net::TcpListener,
     desktop: Pipeline<'_>,
-) -> Result<(), String> {
-    let result = match capture.accept(&listener, desktop.stop_requested) {
+    device_failed: &AtomicBool,
+) -> Result<(), AttemptError> {
+    let (retryable, message) = match capture.accept(&listener, desktop.stop_requested) {
         Ok(Some(stream)) => {
             drop(listener);
-            media::run(Pipeline {
+            match media::run(Pipeline {
                 source: Source::Phone(stream.as_fd()),
                 ..desktop
-            })
+            }) {
+                Ok(()) => return capture.finish(Ok(())).map_err(AttemptError::Fatal),
+                Err(RunError::PhoneStartup(error)) => (true, error),
+                Err(RunError::Device(error)) => {
+                    device_failed.store(true, Ordering::Relaxed);
+                    (false, error)
+                }
+                Err(RunError::Other(error)) => (false, error),
+            }
         }
-        Ok(None) => Ok(()),
-        Err(error) => Err(error),
+        Ok(None) => return capture.finish(Ok(())).map_err(AttemptError::Fatal),
+        Err(error) => (true, error),
     };
-    capture.finish(result)
+    let error = capture.finish(Err(message)).unwrap_err();
+    if retryable && !desktop.received_video.load(Ordering::Relaxed) {
+        Err(AttemptError::Retryable(error))
+    } else {
+        Err(AttemptError::Fatal(error))
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +241,45 @@ mod tests {
             session.events.recv_timeout(Duration::from_secs(7)),
             Ok(Event::Ended(Ok(())))
         ));
+    }
+
+    #[test]
+    fn fatal_startup_error_skips_720p_fallback() {
+        let stop = AtomicBool::new(false);
+        let mut sizes = Vec::new();
+        let mut notified = false;
+        let result = run_with_fallback(
+            &stop,
+            || notified = true,
+            |size| {
+                sizes.push(size);
+                Err(AttemptError::Fatal("missing gstreamer element".into()))
+            },
+        );
+        assert_eq!(sizes, vec![[1920, 1080]]);
+        assert!(!notified);
+        assert_eq!(result, Err("missing gstreamer element".into()));
+    }
+
+    #[test]
+    fn phone_startup_error_retries_at_720p() {
+        let stop = AtomicBool::new(false);
+        let mut sizes = Vec::new();
+        let mut notified = false;
+        let result = run_with_fallback(
+            &stop,
+            || notified = true,
+            |size| {
+                sizes.push(size);
+                if size == [1920, 1080] {
+                    Err(AttemptError::Retryable("1080p rejected".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(sizes, vec![[1920, 1080], [1280, 720]]);
+        assert!(notified);
+        assert_eq!(result, Ok(()));
     }
 }

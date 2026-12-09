@@ -16,11 +16,12 @@ Depends: ${shlibs:Depends},
  android-sdk-platform-tools-common,
  v4l-utils,
  v4l2loopback-modules | v4l2loopback-dkms,
+ v4l2loopback-utils,
  kmod,
  udev,
  pkexec,
  init-system-helpers,
  systemd
-Recommends: avahi-utils, v4l2loopback-utils
+Recommends: avahi-utils
 Description: Android phone webcam for Linux
  Use an Android camera over USB or Wi-Fi and publish a configurable webcam.

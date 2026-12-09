@@ -36,6 +36,7 @@ struct View {
     source_size: Cell<[i32; 2]>,
     tray: RefCell<Option<Tray>>,
     tray_available: Cell<bool>,
+    device_failed: Cell<bool>,
     closing: Cell<bool>,
     closed: Cell<bool>,
     synthetic: bool,
@@ -185,6 +186,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
         source_size: Cell::new([1920, 1080]),
         tray: RefCell::new(None),
         tray_available: Cell::new(false),
+        device_failed: Cell::new(false),
         closing: Cell::new(false),
         closed: Cell::new(false),
         synthetic,
@@ -218,9 +220,9 @@ fn build(application: &gtk::Application, synthetic: bool) {
                 view.setup.set_sensitive(true);
                 view.start.set_sensitive(true);
                 view.wifi.set_sensitive(true);
-                view.refresh_repair_button();
                 let message = match setup {
                     Ok(Ok(output)) if output.code == 0 => {
+                        view.device_failed.set(false);
                         "Webcam ready. Choose USB or Wi-Fi.".into()
                     }
                     Ok(Ok(output)) if !output.stderr.trim().is_empty() => {
@@ -228,6 +230,7 @@ fn build(application: &gtk::Application, synthetic: bool) {
                     }
                     _ => "Webcam setup did not finish.".into(),
                 };
+                view.refresh_repair_button();
                 view.status.set_text(&message);
             }
         });
@@ -382,13 +385,23 @@ fn build(application: &gtk::Application, synthetic: bool) {
     glib::timeout_add_local(Duration::from_millis(33), move || view.tick());
 }
 
+fn should_show_repair(
+    synthetic: bool,
+    has_helper: bool,
+    device_missing: bool,
+    device_failed: bool,
+) -> bool {
+    !synthetic && has_helper && (device_missing || device_failed)
+}
+
 impl View {
     fn refresh_repair_button(&self) {
-        self.setup.set_visible(
-            !self.synthetic
-                && std::path::Path::new("/usr/lib/mintcam/setup-webcam").is_file()
-                && crate::media::Device::find().is_err(),
-        );
+        self.setup.set_visible(should_show_repair(
+            self.synthetic,
+            std::path::Path::new("/usr/lib/mintcam/setup-webcam").is_file(),
+            crate::media::Device::find().is_err(),
+            self.device_failed.get(),
+        ));
     }
 
     fn update_preview(&self) {
@@ -496,6 +509,7 @@ impl View {
                 for event in session.events.try_iter() {
                     match event {
                         Event::Ready(size) => {
+                            self.device_failed.set(false);
                             self.source_size.set(size);
                             let transport = if self.wireless_session.get() {
                                 "Wi-Fi"
@@ -516,7 +530,12 @@ impl View {
                             self.controls.set_sensitive(!self.synthetic);
                         }
                         Event::Status(message) => self.status.set_text(&message),
-                        Event::Ended(result) => ended = Some(result),
+                        Event::Ended(result) => {
+                            self.device_failed.set(
+                                result.is_err() && session.device_failed.load(Ordering::Relaxed),
+                            );
+                            ended = Some(result);
+                        }
                     }
                 }
             }
@@ -545,5 +564,18 @@ impl View {
         if let Err(error) = preferences::save_camera(self.camera.selected()) {
             self.status.set_text(&error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_button_shows_after_device_failure_even_when_node_exists() {
+        assert!(!should_show_repair(false, true, false, false));
+        assert!(should_show_repair(false, true, false, true));
+        assert!(!should_show_repair(true, true, true, true));
+        assert!(!should_show_repair(false, false, true, true));
     }
 }

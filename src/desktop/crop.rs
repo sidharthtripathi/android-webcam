@@ -89,15 +89,20 @@ pub(super) fn install(
                     view.source_size.get(),
                 ) {
                     choosing.set(false);
-                    view.update_framing(Update::Crop(command));
-                    view.status
-                        .set_text("Crop applied. Use Select crop to choose another area.");
+                    let enqueued = view.update_framing(Update::Crop(command));
+                    if let Some(message) = crop_status(enqueued) {
+                        view.status.set_text(message);
+                    }
                 }
             }
         }
         drawing.queue_draw();
     });
     overlay.add_controller(gesture);
+}
+
+fn crop_status(enqueued: bool) -> Option<&'static str> {
+    enqueued.then_some("Crop applied. Use Select crop to choose another area.")
 }
 
 fn crop_command(
@@ -148,6 +153,15 @@ mod tests {
         assert_eq!(
             crop_command(drag, 960, 680, [1280, 720]),
             Some([212, 120, 854, 480])
+        );
+    }
+
+    #[test]
+    fn crop_status_does_not_claim_success_when_dropped() {
+        assert_eq!(crop_status(false), None);
+        assert_eq!(
+            crop_status(true),
+            Some("Crop applied. Use Select crop to choose another area.")
         );
     }
 }
